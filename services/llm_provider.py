@@ -11,18 +11,22 @@ Supported providers
 ───────────────────
   • "openrouter" – OpenRouter unified API  ← recommended
   • "gemini"     – Google Gemini API
+  • "groq"       – Groq API (OpenAI-compatible)
   • "openai"     – OpenAI Chat Completions API
   • "ollama"     – Local Ollama instance (no API key required)
 
 Environment variables (see .env.example for full reference)
 ────────────────────────────────────────────────────────────
-  LLM_PROVIDER         Which provider to use.   Default: "openrouter"
+  LLM_PROVIDER         "auto" uses Gemini → Groq → OpenRouter. Default: "auto"
 
   OPENROUTER_API_KEY   Required when using OpenRouter.
-  OPENROUTER_MODEL     Optional.                Default: "google/gemini-flash-1.5"
+  OPENROUTER_MODEL     Optional.                Default: "google/gemini-3.8-flash"
 
   GEMINI_API_KEY       Required when using Gemini.
-  GEMINI_MODEL         Optional.                Default: "gemini-1.5-flash"
+  GEMINI_MODEL         Optional.                Default: "gemini-3.5-flash-lite"
+
+  GROQ_API_KEY         Required when using Groq.
+  GROQ_MODEL           Optional.                Default: "openai/gpt-oss-120b"
 
   OPENAI_API_KEY       Required when using OpenAI.
   OPENAI_MODEL         Optional.                Default: "gpt-3.5-turbo"
@@ -36,12 +40,125 @@ from __future__ import annotations
 import os
 from typing import Optional, Callable
 
+from core.config import (
+    DEFAULT_GEMINI_MODEL,
+    DEFAULT_GROQ_MODEL,
+    DEFAULT_LLM_PROVIDER,
+    DEFAULT_OPENROUTER_MODEL,
+)
+
+
+_FALLBACK_ORDER = ("gemini", "groq", "openrouter")
+_PROVIDER_LABELS = {"gemini": "Gemini", "groq": "Groq", "openrouter": "OpenRouter"}
+_API_KEY_ENV = {
+    "gemini": "GEMINI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "openrouter": "OPENROUTER_API_KEY",
+}
+
 
 # ── Public interface ───────────────────────────────────────────────────────────
 
 def get_active_provider() -> str:
     """Return the name of the currently configured LLM provider."""
-    return os.getenv("LLM_PROVIDER", "openrouter").strip().lower()
+    return os.getenv("LLM_PROVIDER", DEFAULT_LLM_PROVIDER).strip().lower()
+
+
+def _is_transient_provider_error(error: BaseException) -> bool:
+    """Identify outage, throttling, and transport errors without logging details."""
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        status = getattr(current, "status_code", None)
+        if status is None:
+            status = getattr(current, "code", None)
+        response = getattr(current, "response", None)
+        if status is None and response is not None:
+            status = getattr(response, "status_code", None)
+        try:
+            status = int(status) if status is not None else None
+        except (TypeError, ValueError):
+            status = None
+        if status in {408, 425, 429} or (status is not None and 500 <= status <= 599):
+            return True
+        if any(token in type(current).__name__.lower() for token in (
+            "timeout", "connection", "temporarilyunavailable", "servererror", "internalserver",
+            "gaierror", "nameresolution", "proxyerror",
+        )):
+            return True
+        message = str(current).lower()
+        if any(token in message for token in (
+            "rate limit", "rate_limit", "too many requests", "temporarily unavailable",
+            "resource_exhausted", "resource exhausted", "deadline exceeded",
+            "service unavailable", "connection error", "connection reset", "connection refused",
+            "could not connect", "timed out", "timeout", "network is unreachable",
+            "name or service not known", "failed to resolve", "getaddrinfo", "name resolution",
+            "proxy error",
+            "temporary failure", "bad gateway", "gateway timeout", "http 429", "http 500",
+            "http 502", "http 503", "http 504", " 429", " 500", " 502", " 503", " 504",
+        )):
+            return True
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return False
+
+
+def _provider_error_category(error: BaseException) -> str:
+    """Return a short, credential-safe failure category for the fallback summary."""
+    pending: list[BaseException] = [error]
+    seen: set[int] = set()
+    while pending:
+        current = pending.pop(0)
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        name = type(current).__name__.lower()
+        message = str(current).lower()
+        status = getattr(current, "status_code", None)
+        if status is None:
+            status = getattr(current, "code", None)
+        response = getattr(current, "response", None)
+        if status is None and response is not None:
+            status = getattr(response, "status_code", None)
+        try:
+            status = int(status) if status is not None else None
+        except (TypeError, ValueError):
+            status = None
+        if status is not None:
+            if status in (401, 403): return f"HTTP {status} authentication"
+            if status in (402, 429): return f"HTTP {status} quota/rate limit"
+            if status == 404: return "HTTP 404 invalid model/endpoint"
+            if status in (408, 504): return f"HTTP {status} timeout"
+            if status >= 500: return f"HTTP {status} provider outage"
+            return f"HTTP {status} error"
+        if "ssl" in name or "tls" in message: return "TLS failure"
+        if any(token in name for token in ("gaierror", "nameresolution")) or any(token in message for token in (
+            "name or service not known", "failed to resolve", "getaddrinfo", "name resolution",
+        )): return "DNS failure"
+        if "timeout" in name or "timed out" in message or "deadline exceeded" in message: return "timeout"
+        if "proxy" in name: return "proxy/network failure"
+        if "connection" in name or any(token in message for token in (
+            "connection error", "connection reset", "connection refused", "could not connect",
+        )): return "network connection failure"
+        if any(token in message for token in ("rate limit", "too many requests", "resource exhausted")):
+            return "quota/rate limit"
+        if "service unavailable" in message or "bad gateway" in message: return "provider outage"
+        for linked in (current.__cause__, current.__context__):
+            if linked is not None:
+                pending.append(linked)
+    return "temporary provider failure"
+
+
+def _emit_buffered_chunks(chunks: list[str], callback: Optional[Callable[[str], None]]) -> None:
+    """Publish only the successful provider's chunks, never partial failed output."""
+    if callback:
+        for chunk in chunks:
+            callback(chunk)
 
 
 def call_llm(
@@ -85,17 +202,43 @@ def call_llm(
     dispatch = {
         "openrouter": _call_openrouter,
         "gemini":     _call_gemini,
+        "groq":       _call_groq,
         "openai":     _call_openai,
         "ollama":     _call_ollama,
     }
 
-    if provider not in dispatch:
+    if provider in ("openai", "ollama"):
+        return dispatch[provider](prompt, system_prompt, on_chunk=on_chunk)
+
+    if provider not in ("auto", *_FALLBACK_ORDER):
         raise ValueError(
             f"Unknown LLM_PROVIDER: '{provider}'. "
-            "Valid options are: openrouter, gemini, openai, ollama."
+            "Valid options are: auto, gemini, groq, openrouter, openai, ollama."
         )
 
-    return dispatch[provider](prompt, system_prompt, on_chunk=on_chunk)
+    configured = [name for name in _FALLBACK_ORDER if os.getenv(_API_KEY_ENV[name], "").strip()]
+    if not configured:
+        required = ", ".join(_API_KEY_ENV[name] for name in _FALLBACK_ORDER)
+        raise ValueError(f"No LLM provider API key is configured. Set one of: {required}.")
+
+    failures: list[str] = []
+    for index, name in enumerate(configured):
+        chunks: list[str] = []
+        buffered_callback = chunks.append if on_chunk else None
+        try:
+            response = dispatch[name](prompt, system_prompt, on_chunk=buffered_callback)
+            _emit_buffered_chunks(chunks, on_chunk)
+            return response
+        except Exception as exc:
+            if not _is_transient_provider_error(exc):
+                raise
+            failures.append(f"{_PROVIDER_LABELS[name]}: {_provider_error_category(exc)}")
+            if index == len(configured) - 1:
+                raise RuntimeError(
+                    "All configured LLM providers had temporary failures "
+                    f"(attempt order: {'; '.join(failures)})."
+                ) from None
+    raise RuntimeError("No configured LLM provider returned a response.")
 
 
 # ── Provider implementations ───────────────────────────────────────────────────
@@ -116,7 +259,7 @@ def _call_openrouter(
     --------
     OPENROUTER_API_KEY  Your OpenRouter API key.
     OPENROUTER_MODEL    Any model slug from openrouter.ai/models.
-                        Default: "google/gemini-flash-1.5"
+                        Default: "google/gemini-3.8-flash"
     """
     try:
         from openai import OpenAI
@@ -132,7 +275,7 @@ def _call_openrouter(
             "Add it to your .env file: OPENROUTER_API_KEY=sk-or-..."
         )
 
-    model_name = os.getenv("OPENROUTER_MODEL", "google/gemini-flash-1.5").strip()
+    model_name = os.getenv("OPENROUTER_MODEL", DEFAULT_OPENROUTER_MODEL).strip()
     max_tokens_env = os.getenv("OPENROUTER_MAX_TOKENS", "").strip()
     try:
         max_tokens = int(max_tokens_env) if max_tokens_env else 1600
@@ -236,7 +379,7 @@ def _call_gemini(
             "Add it to your .env file or set it as an environment variable."
         )
 
-    model_name = os.getenv("GEMINI_MODEL", "gemini-1.5-flash").strip()
+    model_name = os.getenv("GEMINI_MODEL", DEFAULT_GEMINI_MODEL).strip()
     genai.configure(api_key=api_key)
 
     # Combine system prompt and user prompt for Gemini
@@ -256,7 +399,7 @@ def _call_gemini(
             generation_config=gen_config,
         )
         if on_chunk:
-            response = model.generate_content(full_prompt, stream=True)
+            response = model.generate_content(full_prompt, stream=True, request_options={"timeout": 30})
             chunks = []
             for chunk in response:
                 t = chunk.text or ""
@@ -265,10 +408,66 @@ def _call_gemini(
                     on_chunk(t)
             return "".join(chunks)
         else:
-            response = model.generate_content(full_prompt)
+            response = model.generate_content(full_prompt, request_options={"timeout": 30})
             return response.text
     except Exception as exc:
         raise RuntimeError(f"Gemini API call failed: {exc}") from exc
+
+
+def _call_groq(
+    prompt: str,
+    system_prompt: Optional[str],
+    on_chunk: Optional[Callable[[str], None]] = None
+) -> str:
+    """Call Groq's OpenAI-compatible Chat Completions API."""
+    try:
+        from openai import OpenAI
+    except ImportError as exc:
+        raise ImportError(
+            "openai is not installed. Run: pip install openai"
+        ) from exc
+
+    api_key = os.getenv("GROQ_API_KEY", "").strip()
+    if not api_key:
+        raise ValueError("GROQ_API_KEY is not set. Add it to your backend .env file.")
+
+    model_name = os.getenv("GROQ_MODEL", DEFAULT_GROQ_MODEL).strip()
+    max_tokens_env = os.getenv("GROQ_MAX_TOKENS", "").strip()
+    try:
+        max_tokens = int(max_tokens_env) if max_tokens_env else 2048
+    except ValueError:
+        max_tokens = 2048
+
+    client = OpenAI(
+        api_key=api_key,
+        base_url="https://api.groq.com/openai/v1",
+        timeout=30.0,
+    )
+    messages: list[dict] = []
+    if system_prompt:
+        messages.append({"role": "system", "content": system_prompt})
+    messages.append({"role": "user", "content": prompt})
+
+    try:
+        response = client.chat.completions.create(
+            model=model_name,
+            messages=messages,
+            temperature=0.0,
+            max_tokens=max_tokens,
+            stream=bool(on_chunk),
+        )
+        if on_chunk:
+            chunks = []
+            for chunk in response:
+                delta = chunk.choices[0].delta.content if (chunk.choices and chunk.choices[0].delta) else ""
+                if delta:
+                    chunks.append(delta)
+                    on_chunk(delta)
+            return "".join(chunks)
+        return response.choices[0].message.content
+    except Exception:
+        # Do not include request details or headers in messages that may be logged.
+        raise RuntimeError("Groq API call failed; check the provider response and configuration.") from None
 
 
 def _call_openai(

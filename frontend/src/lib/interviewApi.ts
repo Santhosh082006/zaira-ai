@@ -167,8 +167,30 @@ export interface InterviewState {
 const getInterviewApiBase = () => `${getApiBase()}/api/interview`;
 
 export const startInterview = async (req: InterviewStartRequest): Promise<InterviewStartResponse> => {
-  const res = await axios.post(`${getInterviewApiBase()}/start`, req);
-  return res.data;
+  try {
+    const res = await axios.post(`${getInterviewApiBase()}/start`, req, { timeout: 60000 });
+    return res.data;
+  } catch (err: unknown) {
+    if (axios.isAxiosError(err)) {
+      const detail = err.response?.data?.detail;
+      if (typeof detail === "string" && detail.trim()) throw new Error(detail);
+      if (Array.isArray(detail)) {
+        const validationMessage = detail
+          .map((item: { msg?: unknown }) => typeof item?.msg === "string" ? item.msg : null)
+          .filter(Boolean)
+          .join(" ");
+        if (validationMessage) throw new Error(validationMessage);
+      }
+      if (err.code === "ECONNABORTED") {
+        throw new Error("Creating the interview session timed out. Check the backend and try again.");
+      }
+      if (!err.response) {
+        throw new Error("Could not reach the interview service. Check that the backend is running, then try again.");
+      }
+      throw new Error(`The interview service rejected session creation (HTTP ${err.response.status}).`);
+    }
+    throw err instanceof Error ? err : new Error("Failed to create the interview session.");
+  }
 };
 
 export const submitAnswerRest = async (req: AnswerSubmission): Promise<AnswerSubmissionResponse> => {

@@ -4,6 +4,7 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import {
   startInterview,
   InterviewStartRequest,
+  InterviewStartResponse,
   Question,
   AnswerSubmissionResponse,
   submitMediaAnswerRest,
@@ -36,6 +37,7 @@ export interface EvalStreamingState {
 
 export function useInterviewSession() {
   const [appState, setAppState] = useState<InterviewAppState>("CONFIG");
+  const [isInitializing, setIsInitializing] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [currentQuestion, setCurrentQuestion] = useState<Question | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -63,6 +65,10 @@ export function useInterviewSession() {
 
   // WebSocket reference
   const wsClientRef = useRef<InterviewWebSocketClient | null>(null);
+  const pendingStartRef = useRef<InterviewStartResponse | null>(null);
+  const pendingRequestRef = useRef<InterviewStartRequest | null>(null);
+  const prepareInFlightRef = useRef(false);
+  const activateInFlightRef = useRef(false);
 
   // Cleanup WebSocket on unmount
   useEffect(() => {
@@ -189,73 +195,123 @@ export function useInterviewSession() {
     }
   }, []);
 
-  const startSession = useCallback(
-    async (onBeforeStart?: () => void) => {
-      // Unlock browser AudioContext during user gesture
-      if (typeof window !== "undefined") {
-        const AudioCtx =
-          window.AudioContext ||
-          (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-        if (AudioCtx) {
-          new AudioCtx().resume().catch(() => {});
-        }
-        try {
-          const primeAudio = new Audio();
-          primeAudio.src =
-            "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
-          primeAudio.volume = 0.01;
-          primeAudio.play().catch(() => {});
-        } catch {
-          // ignore
-        }
-      }
+  const prepareSession = useCallback(async (): Promise<boolean> => {
+    if (prepareInFlightRef.current) return false;
 
-      if (onBeforeStart) onBeforeStart();
-      setAppState("PROCESSING");
+    const req: InterviewStartRequest = {
+      interview_type: interviewType,
+      interview_level: interviewLevel,
+      assessment_goals: assessmentGoals.length > 0 ? assessmentGoals : ["COMMUNICATION"],
+      technical_domain: interviewType === "technical" ? technicalDomain.trim() || null : null,
+      custom_goal: interviewType === "custom" && customGoal.trim() ? customGoal.trim() : null,
+      resume_text: resumeText.trim() ? resumeText.trim() : null,
+      job_description: jobDescription.trim() ? jobDescription.trim() : null,
+    };
+
+    if (!req.interview_type || !req.interview_level || !req.assessment_goals.length) {
+      setErrorMsg("Choose an interview type, level and at least one assessment goal.");
+      return false;
+    }
+    if (interviewType === "technical" && !req.technical_domain) {
+      setErrorMsg("Choose a technical domain before initializing the interview.");
+      return false;
+    }
+    if (interviewType === "custom" && !req.custom_goal) {
+      setErrorMsg("Enter a goal for the custom interview before initializing.");
+      return false;
+    }
+
+    if (pendingStartRef.current && JSON.stringify(pendingRequestRef.current) === JSON.stringify(req)) {
       setErrorMsg(null);
-      setLiveFeedback(null);
+      return true;
+    }
 
-      try {
-        const req: InterviewStartRequest = {
-          interview_type: interviewType,
-          interview_level: interviewLevel,
-          assessment_goals: assessmentGoals.length > 0 ? assessmentGoals : ["COMMUNICATION"],
-          technical_domain: interviewType === "technical" ? technicalDomain : null,
-          custom_goal: interviewType === "custom" && customGoal.trim() ? customGoal.trim() : null,
-          resume_text: resumeText.trim() ? resumeText.trim() : null,
-          job_description: jobDescription.trim() ? jobDescription.trim() : null,
-        };
+    prepareInFlightRef.current = true;
+    setIsInitializing(true);
+    setErrorMsg(null);
+    setLiveFeedback(null);
+    pendingStartRef.current = null;
+    pendingRequestRef.current = null;
+    setSessionId(null);
+    setCurrentQuestion(null);
 
-        const res = await startInterview(req);
-        setSessionId(res.session_id);
-        setCurrentQuestion(res.current_question);
-
-        // Connect WebSocket for updates
-        const client = new InterviewWebSocketClient(
-          res.session_id,
-          handleWsMessage,
-          (err) => {
-            setErrorMsg(err);
-            setAppState("ERROR");
-          },
-          () => {
-            console.log("WS Closed");
-          }
-        );
-
-        wsClientRef.current = client;
-        client.connect();
-      } catch (err: unknown) {
-        if (err instanceof Error) {
-          setErrorMsg(err.message);
-        } else {
-          setErrorMsg("Failed to start interview");
-        }
-        setAppState("ERROR");
+    try {
+      const res = await startInterview(req);
+      if (
+        !res ||
+        typeof res.session_id !== "string" ||
+        !res.session_id.trim() ||
+        !res.current_question ||
+        typeof res.current_question.id !== "string" ||
+        !res.current_question.id.trim() ||
+        typeof res.current_question.question_text !== "string" ||
+        !res.current_question.question_text.trim()
+      ) {
+        throw new Error("The server did not return a valid session ID and opening question.");
       }
-    },
-    [interviewType, interviewLevel, assessmentGoals, technicalDomain, customGoal, resumeText, jobDescription, handleWsMessage]
-  );
+
+      pendingStartRef.current = res;
+      pendingRequestRef.current = req;
+      setSessionId(res.session_id);
+      setCurrentQuestion(res.current_question);
+      return true;
+    } catch (err: unknown) {
+      setSessionId(null);
+      setCurrentQuestion(null);
+      setErrorMsg(err instanceof Error ? err.message : "Failed to create the interview session. Please try again.");
+      return false;
+    } finally {
+      prepareInFlightRef.current = false;
+      setIsInitializing(false);
+    }
+  }, [interviewType, interviewLevel, assessmentGoals, technicalDomain, customGoal, resumeText, jobDescription]);
+
+  const startPreparedSession = useCallback((): boolean => {
+    const prepared = pendingStartRef.current;
+    if (activateInFlightRef.current) return false;
+    if (!prepared) {
+      setErrorMsg("Initialize the interview session before continuing from the device check.");
+      return false;
+    }
+
+    activateInFlightRef.current = true;
+    pendingStartRef.current = null;
+    pendingRequestRef.current = null;
+
+    // Unlock browser audio in response to the user's Continue button gesture.
+    if (typeof window !== "undefined") {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (AudioCtx) new AudioCtx().resume().catch(() => {});
+      try {
+        const primeAudio = new Audio();
+        primeAudio.src = "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+        primeAudio.volume = 0.01;
+        primeAudio.play().catch(() => {});
+      } catch {
+        // ignore
+      }
+    }
+
+    setAppState("PROCESSING");
+    setErrorMsg(null);
+    setLiveFeedback(null);
+    const client = new InterviewWebSocketClient(
+      prepared.session_id,
+      (event) => {
+        activateInFlightRef.current = false;
+        handleWsMessage(event);
+      },
+      (err) => {
+        activateInFlightRef.current = false;
+        setErrorMsg(err);
+        setAppState("ERROR");
+      },
+      () => console.log("WS Closed")
+    );
+    wsClientRef.current = client;
+    client.connect();
+    return true;
+  }, [handleWsMessage]);
 
   const submitAudioAnswer = useCallback(
     async (mediaBlob: Blob, onBeforeSubmit?: () => void) => {
@@ -405,6 +461,11 @@ export function useInterviewSession() {
       wsClientRef.current = null;
     }
     if (onReset) onReset();
+    pendingStartRef.current = null;
+    pendingRequestRef.current = null;
+    prepareInFlightRef.current = false;
+    activateInFlightRef.current = false;
+    setIsInitializing(false);
     setSessionId(null);
     setCurrentQuestion(null);
     setErrorMsg(null);
@@ -420,6 +481,7 @@ export function useInterviewSession() {
 
   return {
     appState,
+    isInitializing,
     setAppState,
     sessionId,
     currentQuestion,
@@ -445,7 +507,8 @@ export function useInterviewSession() {
     assessmentGoals,
     toggleGoal,
     // Actions
-    startSession,
+    prepareSession,
+    startPreparedSession,
     submitAudioAnswer,
     retryAnalysis,
     retryQuestion,

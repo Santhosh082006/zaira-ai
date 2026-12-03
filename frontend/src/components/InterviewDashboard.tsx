@@ -10,10 +10,14 @@ import { useInterviewSession } from "../hooks/useInterviewSession";
 import { InterviewPreflight } from "./interview/InterviewPreflight";
 import { useAvatarVoice } from "../hooks/useAvatarVoice";
 import { useLiveAvatar } from "../hooks/useLiveAvatar";
+import { IllustratedInterviewerAvatar, InterviewerMood } from "./interview/IllustratedInterviewerAvatar";
+
+const RESUME_INTERVIEW_HANDOFF_KEY = "zaira.resumeInterviewContext";
 
 export default function InterviewDashboard() {
   const {
     appState,
+    isInitializing,
     sessionId,
     currentQuestion,
     errorMsg,
@@ -35,7 +39,8 @@ export default function InterviewDashboard() {
     setInterviewLevel,
     assessmentGoals,
     toggleGoal,
-    startSession,
+    prepareSession,
+    startPreparedSession,
     submitAudioAnswer,
     retryAnalysis,
     retryQuestion,
@@ -47,8 +52,24 @@ export default function InterviewDashboard() {
 
   const [questionPhase, setQuestionPhase] = React.useState<"SPEAKING" | "READY_TO_ANSWER">("SPEAKING");
   const [showPreflight, setShowPreflight] = React.useState(false);
+  const [resumeAutoInitialize, setResumeAutoInitialize] = React.useState<string | null>(null);
   const [interviewMediaStream, setInterviewMediaStream] = React.useState<MediaStream | null>(null);
   const interviewMediaStreamRef = React.useRef<MediaStream | null>(null);
+
+  React.useEffect(() => {
+    try {
+      const handoff = window.sessionStorage.getItem(RESUME_INTERVIEW_HANDOFF_KEY);
+      if (!handoff) return;
+      window.sessionStorage.removeItem(RESUME_INTERVIEW_HANDOFF_KEY);
+      const parsed: unknown = JSON.parse(handoff);
+      if (parsed && typeof parsed === "object" && "resumeText" in parsed && typeof parsed.resumeText === "string" && parsed.resumeText.trim()) {
+        setResumeText(parsed.resumeText);
+          setResumeAutoInitialize(parsed.resumeText);
+      }
+    } catch {
+      window.sessionStorage.removeItem(RESUME_INTERVIEW_HANDOFF_KEY);
+    }
+  }, [setResumeText]);
 
   React.useEffect(() => () => {
     interviewMediaStreamRef.current?.getTracks().forEach((track) => track.stop());
@@ -85,6 +106,14 @@ export default function InterviewDashboard() {
     (liveAvatar.isConfigured && liveAvatar.hasActiveStream && liveAvatar.state === "SPEAKING") ||
     avatarVoice.isSpeaking
   );
+  const interviewerMood: InterviewerMood =
+    isAvatarSpeaking
+      ? "speaking"
+      : appState === "PROCESSING"
+      ? "thinking"
+      : appState === "READY" && questionPhase === "READY_TO_ANSWER"
+      ? "listening"
+      : "idle";
 
   const lastSpokenQuestionIdRef = React.useRef<string | null>(null);
   const isFirstQuestionRef = React.useRef<boolean>(true);
@@ -142,10 +171,21 @@ export default function InterviewDashboard() {
     setQuestionPhase("READY_TO_ANSWER");
   }, [liveAvatar, avatarVoice]);
 
-  const handleStart = () => {
+  const handleContinueToInterview = () => {
     setQuestionPhase("SPEAKING");
-    startSession();
+    startPreparedSession();
   };
+
+  const handleInitialize = React.useCallback(async () => {
+    if (await prepareSession()) setShowPreflight(true);
+  }, [prepareSession]);
+
+  React.useEffect(() => {
+    if (resumeAutoInitialize && resumeText === resumeAutoInitialize) {
+      setResumeAutoInitialize(null);
+      void handleInitialize();
+    }
+  }, [resumeAutoInitialize, resumeText, handleInitialize]);
 
   const handleReset = () => {
     lastSpokenQuestionIdRef.current = null;
@@ -195,10 +235,10 @@ export default function InterviewDashboard() {
           <InterviewPreflight
             onBack={() => setShowPreflight(false)}
             onContinue={(stream) => {
+              if (!startPreparedSession()) return;
               interviewMediaStreamRef.current = stream;
               setInterviewMediaStream(stream);
               setShowPreflight(false);
-              handleStart();
             }}
           />
         )}
@@ -218,7 +258,8 @@ export default function InterviewDashboard() {
             setInterviewLevel={setInterviewLevel}
             assessmentGoals={assessmentGoals}
             toggleGoal={toggleGoal}
-            onStart={() => setShowPreflight(true)}
+            onStart={handleInitialize}
+            isInitializing={isInitializing}
             isLiveAvatarConfigured={liveAvatar.isConfigured}
           />
         )}
@@ -286,6 +327,15 @@ export default function InterviewDashboard() {
                     <span>I&apos;m Ready to Answer</span>
                     <ArrowRight className="w-3.5 h-3.5" />
                   </button>
+                </div>
+
+                <div className="mx-auto w-full max-w-sm">
+                  <IllustratedInterviewerAvatar
+                    state={interviewerMood}
+                    audioElement={avatarVoice.audioElement}
+                    wordTimings={avatarVoice.wordTimings}
+                    speechGeneration={avatarVoice.speechGeneration}
+                  />
                 </div>
 
                 {/* Spoken Question Text Subtitle Card */}
@@ -357,6 +407,13 @@ export default function InterviewDashboard() {
 
                   {/* Right Column (4 cols): Attentive Examiner */}
                   <div className="lg:col-span-4 space-y-4">
+                    <IllustratedInterviewerAvatar
+                      state={interviewerMood}
+                      audioElement={avatarVoice.audioElement}
+                      wordTimings={avatarVoice.wordTimings}
+                      speechGeneration={avatarVoice.speechGeneration}
+                      compact
+                    />
                     {/* Examiner Protocol Card */}
                     <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/[0.08] space-y-2 text-xs">
                       <div className="font-semibold text-white flex items-center gap-2">

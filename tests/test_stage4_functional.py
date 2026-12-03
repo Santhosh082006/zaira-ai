@@ -290,7 +290,7 @@ def run_tests():
     api_key  = os.getenv("OPENROUTER_API_KEY", "").strip()
     info(f"Provider : {provider}")
     info(f"Model    : {model}")
-    info(f"API key  : {'SET (...' + api_key[-6:] + ')' if api_key else 'NOT SET'}")
+    info(f"API key  : {'SET' if api_key else 'NOT SET'}")
 
     if not api_key and provider == "openrouter":
         print(f"\n{RED}ERROR: OPENROUTER_API_KEY not set.{RESET}")

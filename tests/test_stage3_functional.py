@@ -54,19 +54,22 @@ def run_tests():
     sep("TruthLens AI — Stage 3 Functional Test")
 
     provider = get_active_provider()
-    model    = os.getenv("OPENROUTER_MODEL", "google/gemini-flash-1.5")
-    api_key  = os.getenv("OPENROUTER_API_KEY", "").strip()
+    configured_providers = [
+        name for name, env_name in (
+            ("Gemini", "GEMINI_API_KEY"),
+            ("Groq", "GROQ_API_KEY"),
+            ("OpenRouter", "OPENROUTER_API_KEY"),
+        ) if os.getenv(env_name, "").strip()
+    ]
 
-    info(f"Provider : {provider}")
-    info(f"Model    : {model}")
-    info(f"API key  : {'SET (...' + api_key[-6:] + ')' if api_key else 'NOT SET'}")
+    info(f"Provider mode : {provider}")
+    info(f"Configured providers : {', '.join(configured_providers) if configured_providers else 'none'}")
 
-    if not api_key and provider == "openrouter":
-        print(f"\n{RED}ERROR: OPENROUTER_API_KEY is not set in your .env file.{RESET}")
+    if not configured_providers:
+        print(f"\n{RED}ERROR: No LLM provider API key is configured in your .env file.{RESET}")
         print("  1. Copy .env.example  ->  .env")
-        print("  2. Set OPENROUTER_API_KEY=sk-or-...")
-        print("  3. Set LLM_PROVIDER=openrouter")
-        print("  4. Re-run this script.")
+        print("  2. Set one or more of GEMINI_API_KEY, GROQ_API_KEY, or OPENROUTER_API_KEY")
+        print("  3. Re-run this script.")
         sys.exit(1)
 
     overall_passed = 0
@@ -85,7 +88,7 @@ def run_tests():
             ok(f"API call succeeded ({elapsed:.1f}s)")
         except Exception as exc:
             elapsed = time.time() - t_start
-            fail(f"API call FAILED after {elapsed:.1f}s: {exc}")
+            fail(f"API call FAILED after {elapsed:.1f}s ({type(exc).__name__})")
             overall_failed += 1
             continue
 

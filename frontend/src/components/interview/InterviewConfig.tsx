@@ -59,7 +59,8 @@ export interface InterviewConfigProps {
   setInterviewLevel: (level: InterviewLevelOption) => void;
   assessmentGoals: string[];
   toggleGoal: (goalId: string) => void;
-  onStart: () => void;
+  onStart: () => void | Promise<void>;
+  isInitializing?: boolean;
   isLiveAvatarConfigured?: boolean;
 }
 
@@ -79,6 +80,7 @@ export function InterviewConfig({
   assessmentGoals,
   toggleGoal,
   onStart,
+  isInitializing = false,
   isLiveAvatarConfigured = false,
 }: InterviewConfigProps) {
   // Resume / JD Tab state
@@ -861,10 +863,12 @@ export function InterviewConfig({
         <button
           type="button"
           onClick={onStart}
-          className="w-full sm:w-auto flex items-center justify-center gap-2 px-8 py-3.5 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-black font-semibold rounded-2xl shadow-[0_0_25px_rgba(16,185,129,0.25)] transition-all transform hover:-translate-y-0.5 active:translate-y-0"
+          disabled={isInitializing}
+          aria-busy={isInitializing}
+          className="w-full sm:w-auto flex items-center justify-center gap-2 px-8 py-3.5 bg-gradient-to-r from-emerald-500 to-teal-500 hover:from-emerald-400 hover:to-teal-400 text-black font-semibold rounded-2xl shadow-[0_0_25px_rgba(16,185,129,0.25)] transition-all transform hover:-translate-y-0.5 active:translate-y-0 disabled:cursor-wait disabled:opacity-70"
         >
-          <span>Initialize Session</span>
-          <ArrowRight className="w-4 h-4" />
+          {isInitializing ? <Loader2 className="w-4 h-4 animate-spin" /> : <ArrowRight className="w-4 h-4" />}
+          <span>{isInitializing ? "Creating Session…" : "Initialize Session"}</span>
         </button>
       </div>
     </div>

@@ -249,7 +249,8 @@ def build_user_prompt(
 
     resume_section = ""
     if state.resume_text:
-        resume_section = f"- Candidate Resume / Experience Profile:\n\"\"\"\n{state.resume_text[:2000]}\n\"\"\"\n"
+        # Include enough of a typical resume to retain work experience and project detail.
+        resume_section = f"- Candidate Resume / Experience Profile:\n\"\"\"\n{state.resume_text[:6000]}\n\"\"\"\n"
 
     jd_section = ""
     if state.job_description:
