@@ -11,6 +11,7 @@ Supports:
 
 from __future__ import annotations
 import io
+import zipfile
 import os
 import re
 from typing import Dict, Any, Optional
@@ -20,6 +21,8 @@ def extract_text_from_pdf(file_bytes: bytes) -> tuple[str, int]:
     import pypdf
     reader = pypdf.PdfReader(io.BytesIO(file_bytes))
     page_count = len(reader.pages)
+    if page_count > 30:
+        raise ValueError("Too many pages")
     text_chunks = []
     for idx, page in enumerate(reader.pages):
         page_text = page.extract_text() or ""
@@ -79,14 +82,19 @@ def parse_resume_document(file_bytes: bytes, filename: str) -> Dict[str, Any]:
         
     try:
         if ext == ".pdf":
+            if not file_bytes.startswith(b"%PDF-"):
+                raise ValueError("Invalid PDF")
             raw_text, pages = extract_text_from_pdf(file_bytes)
-        elif ext in [".docx", ".doc"]:
+        elif ext == ".docx":
+            with zipfile.ZipFile(io.BytesIO(file_bytes)) as archive:
+                if ("word/document.xml" not in archive.namelist() or len(archive.infolist()) > 500
+                        or sum(item.file_size for item in archive.infolist()) > 20 * 1024 * 1024):
+                    raise ValueError("Invalid document")
             raw_text, pages = extract_text_from_docx(file_bytes)
         elif ext in [".txt", ".md", ".rtf", ".text"]:
-            try:
-                raw_text = file_bytes.decode("utf-8")
-            except UnicodeDecodeError:
-                raw_text = file_bytes.decode("latin-1", errors="ignore")
+            raw_text = file_bytes.decode("utf-8-sig")
+            if any(ord(c) < 32 and c not in "\n\r\t\f" for c in raw_text):
+                raise ValueError("Invalid text")
             pages = 1
         else:
             return {
@@ -100,6 +108,8 @@ def parse_resume_document(file_bytes: bytes, filename: str) -> Dict[str, Any]:
             }
             
         cleaned_text = clean_extracted_resume_text(raw_text)
+        if len(cleaned_text) > 60000:
+            raise ValueError("Document too long")
         words = re.findall(r"\b\w+\b", cleaned_text)
         
         if not cleaned_text:
@@ -130,5 +140,5 @@ def parse_resume_document(file_bytes: bytes, filename: str) -> Dict[str, Any]:
             "word_count": 0,
             "char_count": 0,
             "page_count": 0,
-            "error": f"Failed to parse resume document: {str(e)}"
+            "error": "Invalid or oversized document. Use PDF, DOCX or UTF-8 text up to 30 pages and 60,000 characters."
         }

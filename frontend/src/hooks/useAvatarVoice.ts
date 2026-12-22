@@ -10,12 +10,35 @@ interface UseAvatarVoiceOptions {
   onSpeechEnd?: () => void;
 }
 
+type SpeechTimingSource = "none" | "edge-word-boundaries" | "duration-estimate" | "browser-word-boundaries";
+
+function estimateWordTimings(text: string, durationMs: number): WordTiming[] {
+  // Plain MP3 has no timing metadata. Distribute its measured duration by word
+  // length; these are estimates, not provider word boundaries or phoneme times.
+  const words = text.match(/[\p{L}\p{N}]+(?:['’][\p{L}\p{N}]+)*/gu) ?? [];
+  if (!words.length || !Number.isFinite(durationMs) || durationMs <= 0) return [];
+
+  const gapMs = Math.min(90, durationMs / Math.max(8, words.length * 3));
+  const speechDurationMs = Math.max(0, durationMs - gapMs * Math.max(0, words.length - 1));
+  const weights = words.map((word) => Math.max(1, word.replace(/[^\p{L}\p{N}]/gu, "").length));
+  const weightSum = weights.reduce((sum, weight) => sum + weight, 0);
+  let offsetMs = 0;
+
+  return words.map((word, index) => {
+    const wordDurationMs = speechDurationMs * (weights[index] / weightSum);
+    const timing = { word, offset_ms: offsetMs, duration_ms: wordDurationMs };
+    offsetMs += wordDurationMs + gapMs;
+    return timing;
+  });
+}
+
 export function useAvatarVoice(
   _currentQuestion?: Question | null,
-  _autoSpeak: boolean = false,
+  _autoSpeak?: boolean,
   options: UseAvatarVoiceOptions = {}
 ) {
   const [isSpeaking, setIsSpeaking] = useState<boolean>(false);
+  const [isPaused, setIsPaused] = useState<boolean>(false);
   const [questionPhase, setQuestionPhase] = useState<"SPEAKING" | "READY_TO_ANSWER">("READY_TO_ANSWER");
   const [speechFailed, setSpeechFailed] = useState<boolean>(false);
   const [activeWord, setActiveWord] = useState<string>("");
@@ -24,6 +47,7 @@ export function useAvatarVoice(
   const [spokenText, setSpokenText] = useState<string>("");
   const [audioElementState, setAudioElementState] = useState<HTMLAudioElement | null>(null);
   const [speechGeneration, setSpeechGeneration] = useState<number>(0);
+  const [timingSource, setTimingSource] = useState<SpeechTimingSource>("none");
 
   const persistentAudioRef = useRef<HTMLAudioElement | null>(null);
   const audioContextRef = useRef<AudioContext | null>(null);
@@ -31,6 +55,33 @@ export function useAvatarVoice(
   const speakerRef = useRef<QuestionSpeaker | null>(null);
   const currentBlobUrlRef = useRef<string | null>(null);
   const speechIdRef = useRef<number>(0);
+  const playbackModeRef = useRef<"none" | "audio" | "browser">("none");
+  const voiceDiagnosticRef = useRef<Record<string, unknown>>({
+    playbackMode: "none",
+    wordBoundaryCallbackCount: 0,
+    lastBoundaryWord: "",
+  });
+  const publishVoiceDiagnostic = useCallback((patch: Record<string, unknown> = {}) => {
+    if (process.env.NODE_ENV === "production" || typeof window === "undefined") return;
+    Object.assign(voiceDiagnosticRef.current, patch);
+    (window as Window & { __ZAIRA_VOICE_DIAGNOSTICS__?: Record<string, unknown> }).__ZAIRA_VOICE_DIAGNOSTICS__ = { ...voiceDiagnosticRef.current };
+  }, []);
+
+  useEffect(() => {
+    const audio = persistentAudioRef.current;
+    publishVoiceDiagnostic({
+      playbackMode: playbackModeRef.current,
+      isSpeaking,
+      isPaused,
+      activeWord,
+      timingSource,
+      wordTimingCount: wordTimings.length,
+      wordBoundaryCallbackCount: Number(voiceDiagnosticRef.current.wordBoundaryCallbackCount || 0),
+      audioState: audio ? (audio.ended ? "ended" : audio.paused ? "paused" : "playing") : "no-audio",
+      audioCurrentTime: audio ? Number(audio.currentTime.toFixed(3)) : null,
+      audioDuration: audio && Number.isFinite(audio.duration) ? Number(audio.duration.toFixed(3)) : null,
+    });
+  }, [isSpeaking, isPaused, activeWord, timingSource, wordTimings, publishVoiceDiagnostic]);
 
   // Initialize persistent Audio element & Web Audio Analyser on mount
   useEffect(() => {
@@ -41,16 +92,21 @@ export function useAvatarVoice(
       const audio = new Audio();
       audio.crossOrigin = "anonymous";
       persistentAudioRef.current = audio;
-      setAudioElementState(audio);
+      // Publish the audio element when playback begins.
     }
 
     return () => {
       if (persistentAudioRef.current) {
+        persistentAudioRef.current.onplay = null;
+        persistentAudioRef.current.onpause = null;
+        persistentAudioRef.current.onended = null;
+        persistentAudioRef.current.ontimeupdate = null;
+        persistentAudioRef.current.onloadedmetadata = null;
+        persistentAudioRef.current.onerror = null;
         persistentAudioRef.current.pause();
         persistentAudioRef.current.src = "";
         persistentAudioRef.current = null;
       }
-      setAudioElementState(null);
       if (audioContextRef.current && audioContextRef.current.state !== "closed") {
         audioContextRef.current.close().catch(() => {});
         audioContextRef.current = null;
@@ -101,7 +157,10 @@ export function useAvatarVoice(
     speechIdRef.current += 1;
     if (persistentAudioRef.current) {
       persistentAudioRef.current.onplay = null;
+      persistentAudioRef.current.onpause = null;
       persistentAudioRef.current.onended = null;
+      persistentAudioRef.current.ontimeupdate = null;
+      persistentAudioRef.current.onloadedmetadata = null;
       persistentAudioRef.current.onerror = null;
       persistentAudioRef.current.pause();
       persistentAudioRef.current.currentTime = 0;
@@ -113,12 +172,41 @@ export function useAvatarVoice(
     if (speakerRef.current) {
       speakerRef.current.stop();
     }
+    playbackModeRef.current = "none";
+    publishVoiceDiagnostic({ playbackMode: "none", isSpeaking: false, isPaused: false, activeWord: "", timingSource: "none" });
     setIsSpeaking(false);
+    setIsPaused(false);
     setQuestionPhase("READY_TO_ANSWER");
     setActiveWord("");
     setWordTimings([]);
     setSpokenText("");
-  }, []);
+    setTimingSource("none");
+    setAudioElementState(persistentAudioRef.current);
+  }, [publishVoiceDiagnostic]);
+
+  const pauseSpeaking = useCallback(() => {
+    if (playbackModeRef.current === "audio" && persistentAudioRef.current) {
+      persistentAudioRef.current.pause();
+      setIsPaused(true);
+      publishVoiceDiagnostic({ isPaused: true });
+    } else if (playbackModeRef.current === "browser" && typeof window !== "undefined") {
+      window.speechSynthesis?.pause();
+      setIsPaused(true);
+      publishVoiceDiagnostic({ isPaused: true });
+    }
+  }, [publishVoiceDiagnostic]);
+
+  const resumeSpeaking = useCallback(() => {
+    if (playbackModeRef.current === "audio" && persistentAudioRef.current) {
+      persistentAudioRef.current.play().catch((err) => {
+        console.warn("[AvatarVoice] Audio resume failed:", err);
+      });
+    } else if (playbackModeRef.current === "browser" && typeof window !== "undefined") {
+      window.speechSynthesis?.resume();
+      setIsPaused(false);
+      publishVoiceDiagnostic({ isPaused: false });
+    }
+  }, [publishVoiceDiagnostic]);
 
   // Authoritative single-channel speech articulation
   const speakText = useCallback(
@@ -139,20 +227,48 @@ export function useAvatarVoice(
       setSpeechFailed(false);
       setSpokenText(text);
       setWordTimings([]);
+      setTimingSource("none");
       setActiveWord("");
+      setIsPaused(false);
       setSpeechGeneration((prev) => prev + 1);
+      voiceDiagnosticRef.current.wordBoundaryCallbackCount = 0;
+      publishVoiceDiagnostic({ playbackMode: "pending", isSpeaking: false, isPaused: false, activeWord: "", timingSource: "none", wordTimingCount: 0, wordBoundaryCallbackCount: 0 });
 
       const playBrowserSpeechFallback = (resolve: (ok: boolean) => void) => {
         if (mySpeechId !== speechIdRef.current) {
           resolve(false);
           return;
         }
+        if (playbackModeRef.current === "audio" && persistentAudioRef.current) {
+          const fallbackAudio = persistentAudioRef.current;
+          fallbackAudio.onplay = null;
+          fallbackAudio.onpause = null;
+          fallbackAudio.onended = null;
+          fallbackAudio.ontimeupdate = null;
+          fallbackAudio.onloadedmetadata = null;
+          fallbackAudio.onerror = null;
+          fallbackAudio.pause();
+          fallbackAudio.removeAttribute("src");
+          fallbackAudio.load();
+          if (currentBlobUrlRef.current) {
+            URL.revokeObjectURL(currentBlobUrlRef.current);
+            currentBlobUrlRef.current = null;
+          }
+        }
+        playbackModeRef.current = "browser";
+        setAudioElementState(null);
+        setWordTimings([]);
+        setTimingSource("browser-word-boundaries");
+        setIsPaused(false);
+        publishVoiceDiagnostic({ playbackMode: "browser-speech-synthesis", timingSource: "browser-word-boundaries", wordTimingCount: 0, isPaused: false });
         if (speakerRef.current && speakerRef.current.isAvailable()) {
           speakerRef.current.speak(
             text,
             () => {
               if (mySpeechId !== speechIdRef.current) return;
               setIsSpeaking(true);
+              setIsPaused(false);
+              publishVoiceDiagnostic({ isSpeaking: true, isPaused: false, playbackMode: "browser-speech-synthesis" });
               setQuestionPhase("SPEAKING");
               options.onSpeechStart?.();
             },
@@ -162,8 +278,13 @@ export function useAvatarVoice(
                 return;
               }
               setIsSpeaking(false);
+              setIsPaused(false);
+              playbackModeRef.current = "none";
+              setAudioElementState(persistentAudioRef.current);
               setQuestionPhase("READY_TO_ANSWER");
               setActiveWord("");
+              setTimingSource("none");
+              publishVoiceDiagnostic({ playbackMode: "none", isSpeaking: false, isPaused: false, activeWord: "", timingSource: "none" });
               options.onSpeechEnd?.();
               resolve(true);
             },
@@ -173,8 +294,13 @@ export function useAvatarVoice(
                 return;
               }
               setIsSpeaking(false);
+              setIsPaused(false);
+              playbackModeRef.current = "none";
+              setAudioElementState(persistentAudioRef.current);
               setQuestionPhase("READY_TO_ANSWER");
               setActiveWord("");
+              setTimingSource("none");
+              publishVoiceDiagnostic({ playbackMode: "none", isSpeaking: false, isPaused: false, activeWord: "", timingSource: "none" });
               setSpeechFailed(true);
               options.onSpeechEnd?.();
               resolve(false);
@@ -182,11 +308,19 @@ export function useAvatarVoice(
             (_charIdx, _charLen, word) => {
               if (mySpeechId !== speechIdRef.current) return;
               if (word) setActiveWord(word);
+              const callbackCount = Number(voiceDiagnosticRef.current.wordBoundaryCallbackCount || 0) + 1;
+              voiceDiagnosticRef.current.wordBoundaryCallbackCount = callbackCount;
+              publishVoiceDiagnostic({ wordBoundaryCallbackCount: callbackCount, lastBoundaryWord: word || "", activeWord: word || "" });
             }
           );
         } else {
           setIsSpeaking(false);
+          setIsPaused(false);
+          playbackModeRef.current = "none";
+          setAudioElementState(persistentAudioRef.current);
           setQuestionPhase("READY_TO_ANSWER");
+          setTimingSource("none");
+          publishVoiceDiagnostic({ playbackMode: "none", isSpeaking: false, isPaused: false, activeWord: "", timingSource: "none" });
           setSpeechFailed(true);
           options.onSpeechEnd?.();
           resolve(false);
@@ -203,6 +337,8 @@ export function useAvatarVoice(
 
         if (timed?.wordTimings?.length) {
           setWordTimings(timed.wordTimings);
+          setTimingSource("edge-word-boundaries");
+          publishVoiceDiagnostic({ timingSource: "edge-word-boundaries", wordTimingCount: timed.wordTimings.length });
         }
         if (timed?.spokenText) {
           setSpokenText(timed.spokenText);
@@ -213,16 +349,44 @@ export function useAvatarVoice(
             const audio = persistentAudioRef.current!;
             const url = URL.createObjectURL(audioBlob);
             currentBlobUrlRef.current = url;
-
-            audio.src = url;
+            playbackModeRef.current = "audio";
             setAudioElementState(audio);
+            publishVoiceDiagnostic({ playbackMode: "html-audio", audioState: "loading" });
+
+            audio.onloadedmetadata = () => {
+              if (mySpeechId !== speechIdRef.current) return;
+              publishVoiceDiagnostic({ audioDuration: Number.isFinite(audio.duration) ? Number(audio.duration.toFixed(3)) : null, audioCurrentTime: Number(audio.currentTime.toFixed(3)), audioState: audio.paused ? "paused" : "playing" });
+              if (timed?.wordTimings?.length) return;
+              const estimated = estimateWordTimings(timed?.spokenText || text, audio.duration * 1000);
+              setWordTimings(estimated);
+              setTimingSource(estimated.length ? "duration-estimate" : "none");
+              publishVoiceDiagnostic({ timingSource: estimated.length ? "duration-estimate" : "none", wordTimingCount: estimated.length, audioDuration: Number(audio.duration.toFixed(3)) });
+            };
+
+            audio.ontimeupdate = () => {
+              if (mySpeechId !== speechIdRef.current) return;
+              const timeMs = audio.currentTime * 1000;
+              const activeTimedWord = timed?.wordTimings?.find(
+                ({ offset_ms, duration_ms }) => timeMs >= offset_ms && timeMs <= offset_ms + duration_ms
+              )?.word ?? "";
+              publishVoiceDiagnostic({ audioState: audio.paused ? "paused" : "playing", audioCurrentTime: Number(audio.currentTime.toFixed(3)), audioDuration: Number.isFinite(audio.duration) ? Number(audio.duration.toFixed(3)) : null });
+              publishVoiceDiagnostic({ activeTimedWord });
+            };
 
             // Only enter speaking state when audio genuinely begins playing
             audio.onplay = () => {
               if (mySpeechId !== speechIdRef.current) return;
               setIsSpeaking(true);
+              setIsPaused(false);
+              publishVoiceDiagnostic({ playbackMode: "html-audio", isSpeaking: true, isPaused: false, audioState: "playing" });
               setQuestionPhase("SPEAKING");
               options.onSpeechStart?.();
+            };
+
+            audio.onpause = () => {
+              if (mySpeechId !== speechIdRef.current || playbackModeRef.current !== "audio" || audio.ended) return;
+              setIsPaused(true);
+              publishVoiceDiagnostic({ isPaused: true, audioState: "paused", audioCurrentTime: Number(audio.currentTime.toFixed(3)) });
             };
 
             audio.onended = () => {
@@ -235,9 +399,13 @@ export function useAvatarVoice(
                 return;
               }
               setIsSpeaking(false);
+              setIsPaused(false);
+              playbackModeRef.current = "none";
+              publishVoiceDiagnostic({ playbackMode: "none", isSpeaking: false, isPaused: false, audioState: "ended", audioCurrentTime: Number(audio.currentTime.toFixed(3)) });
               setQuestionPhase("READY_TO_ANSWER");
               setActiveWord("");
               setWordTimings([]);
+              setTimingSource("none");
               options.onSpeechEnd?.();
               resolve(true);
             };
@@ -253,14 +421,19 @@ export function useAvatarVoice(
                 return;
               }
               setIsSpeaking(false);
+              setIsPaused(false);
+              playbackModeRef.current = "none";
+              publishVoiceDiagnostic({ playbackMode: "none", isSpeaking: false, isPaused: false, audioState: "error" });
               setQuestionPhase("READY_TO_ANSWER");
               setActiveWord("");
               setWordTimings([]);
+              setTimingSource("none");
               setSpeechFailed(true);
               options.onSpeechEnd?.();
               resolve(false);
             };
 
+            audio.src = url;
             audio.play().catch((playErr) => {
               console.warn("[AvatarVoice] Audio play error, using browser speech:", playErr);
               playBrowserSpeechFallback(resolve);
@@ -276,16 +449,19 @@ export function useAvatarVoice(
         console.warn("[AvatarVoice] speakText error:", err);
         if (mySpeechId === speechIdRef.current) {
           setIsSpeaking(false);
+          setIsPaused(false);
+          playbackModeRef.current = "none";
           setQuestionPhase("READY_TO_ANSWER");
           setActiveWord("");
           setWordTimings([]);
+          setTimingSource("none");
           setSpeechFailed(true);
           options.onSpeechEnd?.();
         }
         return false;
       }
     },
-    [stopSpeaking, ensureAudioGraph, options]
+    [stopSpeaking, ensureAudioGraph, options, publishVoiceDiagnostic]
   );
 
   const speakQuestion = useCallback(
@@ -299,6 +475,9 @@ export function useAvatarVoice(
     setActiveWord("");
     setWordTimings([]);
     setIsSpeaking(false);
+    setIsPaused(false);
+    playbackModeRef.current = "none";
+    setTimingSource("none");
     setQuestionPhase("READY_TO_ANSWER");
   }, []);
 
@@ -313,6 +492,7 @@ export function useAvatarVoice(
 
   return {
     isSpeaking,
+    isPaused,
     questionPhase,
     setQuestionPhase,
     speechFailed,
@@ -320,12 +500,15 @@ export function useAvatarVoice(
     wordTimings,
     spokenText,
     speechGeneration,
+    timingSource,
     analyserNode,
     audioElement: audioElementState,
     questionAudioBlob: null,
     speakText,
     speakQuestion,
     stopSpeaking,
+    pauseSpeaking,
+    resumeSpeaking,
     handleAvatarSpeechEnd,
     resetVoiceState,
   };

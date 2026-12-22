@@ -20,6 +20,8 @@ import json
 import uuid
 import unittest
 from fastapi.testclient import TestClient
+from fastapi import Request, Response
+from backend.access import grant, revoke
 
 from backend.api import (
     app,
@@ -47,6 +49,12 @@ class TestVideoAnalysisPipeline(unittest.TestCase):
     def setUpClass(cls):
         cls.client = TestClient(app)
 
+    def authorize(self, sid):
+        response = Response()
+        grant(response, sid, Request({"type": "http", "headers": [], "path": "/"}))
+        self.addCleanup(revoke, sid)
+        self.client.cookies.update({f"zaira_{sid}": response.headers["set-cookie"].split(";")[0].split("=", 1)[1]})
+
     def test_get_analysis_unknown_session_returns_404(self):
         unknown_id = f"nonexistent-{uuid.uuid4()}"
         response = self.client.get(f"/api/analysis/{unknown_id}")
@@ -63,6 +71,7 @@ class TestVideoAnalysisPipeline(unittest.TestCase):
             "message": "Analyzing vocal delivery...",
         }
         try:
+            self.authorize(sid)
             response = self.client.get(f"/api/analysis/{sid}")
             self.assertEqual(response.status_code, 200)
             data = response.json()
@@ -81,6 +90,7 @@ class TestVideoAnalysisPipeline(unittest.TestCase):
             "error": "Audio demux failed: corrupted video container",
         }
         try:
+            self.authorize(sid)
             response = self.client.get(f"/api/analysis/{sid}")
             self.assertEqual(response.status_code, 200)
             data = response.json()
@@ -198,6 +208,7 @@ class TestVideoAnalysisPipeline(unittest.TestCase):
             self.assertTrue(os.path.exists(chk_path))
 
             # Restored via GET endpoint
+            self.authorize(sid)
             response = self.client.get(f"/api/analysis/{sid}")
             self.assertEqual(response.status_code, 200)
             data = response.json()

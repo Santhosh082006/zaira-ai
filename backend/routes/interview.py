@@ -2,10 +2,11 @@ from fastapi import APIRouter, HTTPException, File, UploadFile, Form, Response
 from typing import Dict, Any
 import os
 import json
-import tempfile
+from fastapi import Request
+from backend.access import STORE, grant, require_access
+from backend.uploads import MAX_DOCUMENT, stage_media
 import asyncio
 import hashlib
-import traceback
 import aiofiles
 
 from backend.schemas.interview import (
@@ -29,12 +30,15 @@ from core.interview_session import InterviewSessionService
 from core.media_processor import MediaProcessor
 from services.resume_parser import parse_resume_document
 
-# TTS audio cache directory (disk-based, keyed by voice+text hash)
-TTS_CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), '.cache', 'tts')
-os.makedirs(TTS_CACHE_DIR, exist_ok=True)
+# TTS audio cache directory (disk-based, keyed by voice+text hash). It stays
+# beside the session database so a configured data directory contains all
+# generated candidate-related files.
+TTS_CACHE_DIR = str(STORE / "tts")
+TTS_CACHE_ENABLED = os.getenv("ZAIRA_TTS_DISK_CACHE") == "1"
+if TTS_CACHE_ENABLED:
+    os.makedirs(TTS_CACHE_DIR, exist_ok=True)
 
-# Module-level singleton ensures sessions persist in memory across HTTP requests
-session_service = InterviewSessionService()
+session_service = InterviewSessionService(str(STORE))
 media_processor = MediaProcessor()
 
 router = APIRouter(prefix="/api/interview", tags=["Interview"])
@@ -119,7 +123,7 @@ def _map_structured_evaluation(record, cm):
     )
 
 @router.post("/start", response_model=StartInterviewResponse)
-def start_interview(req: StartInterviewRequest):
+def start_interview(req: StartInterviewRequest, request: Request, response: Response):
     try:
         state, first_question = session_service.start_interview(
             interview_type=req.interview_type,
@@ -131,7 +135,7 @@ def start_interview(req: StartInterviewRequest):
             job_description=req.job_description
         )
         
-        return StartInterviewResponse(
+        result = StartInterviewResponse(
             session_id=state.session_id,
             current_question=_map_domain_question(first_question),
             interview_type=state.interview_type,
@@ -144,6 +148,12 @@ def start_interview(req: StartInterviewRequest):
             completion_status=state.completion_status,
             interview_progress=state.interview_progress
         )
+        try:
+            grant(response, state.session_id, request)
+        except Exception:
+            session_service.delete_session(state.session_id)
+            raise
+        return result
     except Exception as e:
         # Avoid exposing raw Python stack traces
         raise HTTPException(status_code=500, detail="Internal Server Error during initialization")
@@ -164,10 +174,11 @@ def _map_actionable_findings(record):
     return findings
 
 @router.post("/answer", response_model=AnswerSubmissionResponse)
-def submit_answer(req: AnswerSubmissionRequest):
+def submit_answer(req: AnswerSubmissionRequest, request: Request):
+    require_access(request, req.session_id)
     try:
         from backend.routes.interview_ws import ws_manager
-        from backend.schemas.interview_ws import WSServerProcessing, WSServerEvalStreamChunk
+        from backend.schemas.interview_ws import WSServerProcessing
 
         def on_stage_cb(stage: str, message: str, progress: int):
             ws_manager.broadcast_sync(
@@ -175,24 +186,13 @@ def submit_answer(req: AnswerSubmissionRequest):
                 WSServerProcessing(stage=stage, progress=progress, message=message).model_dump_json()
             )
 
-        def on_chunk_cb(chunk: str):
-            ws_manager.broadcast_sync(
-                req.session_id,
-                WSServerEvalStreamChunk(stage="reasoning", chunk=chunk, progress=75).model_dump_json()
-            )
-
         state, next_question, record, decision = session_service.process_candidate_answer(
             session_id=req.session_id,
             question_id=req.question_id,
             transcript=req.transcript,
-            content_analysis=req.content_analysis,
-            speech_metrics=req.speech_metrics,
-            visual_metrics=req.visual_metrics,
-            language_metrics=req.language_metrics,
+            content_analysis={},
             duration=req.duration,
-            media_reference=req.media_reference,
-            on_stage=on_stage_cb,
-            on_chunk=on_chunk_cb
+            on_stage=on_stage_cb
         )
         
         coverage_status = {k: v.status for k, v in state.competency_coverage.items()}
@@ -234,7 +234,7 @@ def submit_answer(req: AnswerSubmissionRequest):
         err = str(ve)
         if "Invalid session ID" in err:
             raise HTTPException(status_code=404, detail="Session not found")
-        elif "Wrong question ID" in err or "already completed" in err:
+        elif any(reason in err for reason in ("Wrong question ID", "already completed", "Session changed")):
             raise HTTPException(status_code=409, detail=err)
         else:
             raise HTTPException(status_code=422, detail=err)
@@ -242,7 +242,8 @@ def submit_answer(req: AnswerSubmissionRequest):
         raise HTTPException(status_code=500, detail="Internal Server Error during evaluation")
 
 @router.post("/retry", response_model=RetryAnswerResponse)
-def retry_answer(req: RetryAnswerRequest):
+def retry_answer(req: RetryAnswerRequest, request: Request):
+    require_access(request, req.session_id)
     try:
         state, question, orig_record = session_service.prepare_retry(
             session_id=req.session_id,
@@ -261,7 +262,8 @@ def retry_answer(req: RetryAnswerRequest):
         raise HTTPException(status_code=500, detail="Internal Server Error preparing retry")
 
 @router.get("/state/{session_id}")
-def get_interview_state(session_id: str):
+def get_interview_state(session_id: str, request: Request):
+    require_access(request, session_id)
     state = session_service.get_session(session_id)
     if not state:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -270,7 +272,8 @@ def get_interview_state(session_id: str):
     return state.model_dump()
 
 @router.get("/{session_id}/report")
-def get_interview_report(session_id: str):
+def get_interview_report(session_id: str, request: Request):
+    require_access(request, session_id)
     """
     Cumulative final performance report card for an interview session.
     Aggregates multimodal telemetry, competency coverage, rubric breakdowns,
@@ -286,6 +289,10 @@ def get_interview_report(session_id: str):
         rec = session_service.get_answer_record(ans_id)
         if rec:
             records.append(rec)
+
+    # Retain all revisions in the archive but count each revised answer once.
+    replaced = {r.revision_target_answer_id for r in records if r.is_revision}
+    records = [r for r in records if r.answer_id not in replaced]
 
     # 1. Overall Score Calculation
     scores = [r.overall_answer_quality for r in records if r.overall_answer_quality is not None]
@@ -449,49 +456,24 @@ def get_interview_report(session_id: str):
 
 @router.post("/{session_id}/answer/media", response_model=AnswerSubmissionResponse)
 async def submit_media_answer(
+    request: Request,
     session_id: str,
     question_id: str = Form(...),
     file: UploadFile = File(...)
 ):
-    # Save uploaded file to temp path
-    suffix = os.path.splitext(file.filename)[1] if file.filename else ".webm"
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        content = await file.read()
-        tmp.write(content)
-        tmp_path = tmp.name
-
+    require_access(request, session_id)
+    state = session_service.get_session(session_id)
+    if not state or state.current_question_id != question_id:
+        raise HTTPException(409, "This question is no longer active")
+    tmp_path, media_type = await stage_media(file)
     try:
-        # Determine whether file is video or audio-only
-        is_video = False
-        content_type = (file.content_type or "").lower()
-        if content_type.startswith("audio/"):
-            is_video = False
-        elif content_type.startswith("video/"):
-            is_video = True
-        elif file.filename and "audio" in file.filename.lower():
-            is_video = False
-        elif suffix.lower() in [".mp4", ".mov", ".avi", ".mkv"]:
-            is_video = True
-        elif suffix.lower() in [".wav", ".mp3", ".ogg", ".m4a", ".aac", ".flac"]:
-            is_video = False
-        elif suffix.lower() == ".webm":
-            is_video = "video" in content_type
-
-        media_type = "video" if is_video else "audio"
-
         from backend.routes.interview_ws import ws_manager
-        from backend.schemas.interview_ws import WSServerProcessing, WSServerEvalStreamChunk
+        from backend.schemas.interview_ws import WSServerProcessing
 
         def on_stage_cb(stage: str, message: str, progress: int):
             ws_manager.broadcast_sync(
                 session_id,
                 WSServerProcessing(stage=stage, progress=progress, message=message).model_dump_json()
-            )
-
-        def on_chunk_cb(chunk: str):
-            ws_manager.broadcast_sync(
-                session_id,
-                WSServerEvalStreamChunk(stage="reasoning", chunk=chunk, progress=75).model_dump_json()
             )
 
         # Invoke session service asynchronously to avoid blocking the event loop
@@ -502,8 +484,7 @@ async def submit_media_answer(
             media_path=tmp_path,
             media_type=media_type,
             media_processor=media_processor,
-            on_stage=on_stage_cb,
-            on_chunk=on_chunk_cb
+            on_stage=on_stage_cb
         )
 
         coverage_status = {k: v.status for k, v in state.competency_coverage.items()}
@@ -545,13 +526,12 @@ async def submit_media_answer(
         err = str(ve)
         if "Invalid session ID" in err:
             raise HTTPException(status_code=404, detail="Session not found")
-        elif "Wrong question ID" in err or "already completed" in err:
+        elif any(reason in err for reason in ("Wrong question ID", "already completed", "Session changed")):
             raise HTTPException(status_code=409, detail=err)
         else:
             raise HTTPException(status_code=422, detail=err)
     except Exception as e:
-        traceback.print_exc()
-        raise HTTPException(status_code=500, detail=f"Internal Server Error during media evaluation: {str(e)}")
+        raise HTTPException(status_code=500, detail="Unable to process recording. Please retry.")
     finally:
         # Cleanup temp file safely
         if os.path.exists(tmp_path):
@@ -565,21 +545,11 @@ async def parse_resume_endpoint(file: UploadFile = File(...)):
     """
     Parses an uploaded resume file (PDF, DOCX, TXT) and returns cleanly extracted text and metadata.
     """
-    try:
-        content = await file.read()
-        res = parse_resume_document(content, file.filename or "resume.pdf")
-        return ResumeParseResponse(**res)
-    except Exception as e:
-        traceback.print_exc()
-        return ResumeParseResponse(
-            success=False,
-            filename=file.filename or "uploaded_file",
-            text="",
-            word_count=0,
-            char_count=0,
-            page_count=0,
-            error=f"Error parsing resume: {str(e)}"
-        )
+    content = await file.read(MAX_DOCUMENT + 1)
+    if len(content) > MAX_DOCUMENT:
+        raise HTTPException(413, "Resume exceeds 5 MiB")
+    res = await asyncio.to_thread(parse_resume_document, content, file.filename or "resume.pdf")
+    return ResumeParseResponse(**res)
 
 @router.post("/avatar/token", response_model=AvatarTokenResponse)
 async def generate_avatar_session_token():
@@ -685,16 +655,15 @@ async def generate_avatar_session_token():
                 provider="heygen_liveavatar",
                 avatar_id=avatar_id or None,
                 voice_id=voice_id or None,
-                message=f"HeyGen response did not contain an access token. Details: {res_data}"
+                message="Avatar provider did not return an access token."
             )
     except urllib.error.HTTPError as http_err:
-        err_msg = http_err.read().decode("utf-8") if http_err.fp else str(http_err)
         return AvatarTokenResponse(
             available=False,
             provider="heygen_liveavatar",
             avatar_id=avatar_id or None,
             voice_id=voice_id or None,
-            message=f"HeyGen authentication error ({http_err.code}): {err_msg}"
+            message="Avatar provider authentication failed."
         )
     except Exception as e:
         return AvatarTokenResponse(
@@ -702,15 +671,14 @@ async def generate_avatar_session_token():
             provider="heygen_liveavatar",
             avatar_id=avatar_id or None,
             voice_id=voice_id or None,
-            message=f"Unable to reach HeyGen API: {str(e)}"
+            message="Unable to reach avatar provider."
         )
 
 def format_conversational_speech_flow(text: str) -> str:
     """
     Transforms written interview prompts into natural, conversational spoken cadence:
-    - Inserts subtle breath pauses before coordinating clauses ('... and ', '... specifically ').
-    - Softens abrupt robotic punctuation and handles technical abbreviations.
-    - Prevents rushing through long questions.
+    - Keeps ordinary punctuation as short, natural pauses between clauses.
+    - Softens abrupt punctuation and handles technical abbreviations.
     """
     import re
     clean = text.strip()
@@ -735,19 +703,18 @@ def format_conversational_speech_flow(text: str) -> str:
     clean = re.sub(r'\bREST\b', 'Rest', clean)
     clean = re.sub(r'\bRESTful\b', 'Rest-ful', clean)
 
-    # Conversational breath pauses before major joining phrases
-    clean = re.sub(r',\s+(and|or|specifically|particularly|as well as|for instance|for example)\s+', r'... \1 ', clean, flags=re.IGNORECASE)
-    clean = re.sub(r';\s*', '... ', clean)
-    clean = re.sub(r':\s*', '... ', clean)
+    # Avoid inserting ellipses: they create overly long, dramatic pauses.
+    clean = re.sub(r';\s*', ', ', clean)
+    clean = re.sub(r':\s*', ', ', clean)
     
     # Natural cadence break for longer compound sentences
-    if len(clean) > 60 and "... and " not in clean and ", and " not in clean:
-        parts = re.split(r'(\s+and\s+)', clean, maxsplit=1)
-        if len(parts) == 3 and len(parts[0]) > 25:
-            clean = parts[0] + '... and ' + parts[2].strip()
+    if len(clean) > 75 and ", and " not in clean and ", or " not in clean:
+        parts = re.split(r'(\s+(?:and|or)\s+)', clean, maxsplit=1, flags=re.IGNORECASE)
+        if len(parts) == 3 and len(parts[0]) > 35:
+            clean = parts[0].rstrip() + "," + parts[1] + parts[2].lstrip()
 
     # Slight pause after introductory clauses
-    clean = re.sub(r'^(To start with|First of all|For your first question|To begin|Let\'s begin|Moving on|Building on that)\s*,?\s*', r'\1... ', clean, flags=re.IGNORECASE)
+    clean = re.sub(r'^(To start with|First of all|For your first question|To begin|Let\'s begin|Moving on|Building on that)\s*,?\s*', r'\1, ', clean, flags=re.IGNORECASE)
     
     return clean
 
@@ -823,7 +790,7 @@ async def generate_speech_audio(req: TTSRequest):
         import edge_tts
         import base64
         voice = req.voice or "en-US-AvaNeural"
-        rate = req.rate or "-3%"
+        rate = req.rate or "-12%"
         pitch = req.pitch or "+0Hz"
         fmt = (req.audio_format or "").lower()
         is_pcm = fmt in ("pcm24k", "pcm")
@@ -841,7 +808,7 @@ async def generate_speech_audio(req: TTSRequest):
         loop = asyncio.get_event_loop()
 
         # Check PCM cache
-        if is_pcm and os.path.exists(cache_pcm_path) and os.path.getsize(cache_pcm_path) > 0:
+        if TTS_CACHE_ENABLED and is_pcm and os.path.exists(cache_pcm_path) and os.path.getsize(cache_pcm_path) > 0:
             try:
                 async with aiofiles.open(cache_pcm_path, "r", encoding="utf-8") as f:
                     cached_json = await f.read()
@@ -851,7 +818,7 @@ async def generate_speech_audio(req: TTSRequest):
 
         # Check MP3 + WordBoundary timings cache
         word_timings = None
-        if is_mp3_timings and os.path.exists(cache_mp3_path) and os.path.exists(cache_timings_path):
+        if TTS_CACHE_ENABLED and is_mp3_timings and os.path.exists(cache_mp3_path) and os.path.exists(cache_timings_path):
             try:
                 async with aiofiles.open(cache_mp3_path, "rb") as f:
                     audio_bytes = await f.read()
@@ -870,7 +837,7 @@ async def generate_speech_audio(req: TTSRequest):
 
         # Check MP3 cache (if not needing fresh timings)
         audio_bytes = None
-        if not is_mp3_timings and os.path.exists(cache_mp3_path) and os.path.getsize(cache_mp3_path) > 0:
+        if TTS_CACHE_ENABLED and not is_mp3_timings and os.path.exists(cache_mp3_path) and os.path.getsize(cache_mp3_path) > 0:
             async with aiofiles.open(cache_mp3_path, "rb") as f:
                 audio_bytes = await f.read()
 
@@ -911,16 +878,18 @@ async def generate_speech_audio(req: TTSRequest):
                 raise HTTPException(status_code=503, detail="TTS service returned empty audio stream.")
 
             # Write MP3 and WordBoundary timings to cache
-            async with aiofiles.open(cache_mp3_path, "wb") as f:
-                await f.write(audio_bytes)
-            if word_timings:
-                async with aiofiles.open(cache_timings_path, "w", encoding="utf-8") as f:
-                    await f.write(json.dumps(word_timings))
+            if TTS_CACHE_ENABLED:
+                async with aiofiles.open(cache_mp3_path, "wb") as f:
+                    await f.write(audio_bytes)
+                if word_timings:
+                    async with aiofiles.open(cache_timings_path, "w", encoding="utf-8") as f:
+                        await f.write(json.dumps(word_timings))
 
         if is_pcm:
             pcm_result = await loop.run_in_executor(None, _convert_to_pcm24k_chunks, audio_bytes)
-            async with aiofiles.open(cache_pcm_path, "w") as f:
-                await f.write(json.dumps(pcm_result))
+            if TTS_CACHE_ENABLED:
+                async with aiofiles.open(cache_pcm_path, "w") as f:
+                    await f.write(json.dumps(pcm_result))
             return pcm_result
 
         if is_mp3_timings:
@@ -936,4 +905,4 @@ async def generate_speech_audio(req: TTSRequest):
     except HTTPException:
         raise
     except Exception as e:
-        raise HTTPException(status_code=503, detail=f"TTS synthesis unavailable: {str(e)}")
+        raise HTTPException(status_code=503, detail="Speech synthesis unavailable. Please retry.")

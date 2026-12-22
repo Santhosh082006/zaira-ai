@@ -56,6 +56,8 @@ class ControllerDecisionLog(BaseModel):
     reason: str
 
 class InterviewState(BaseModel):
+    version: int = 0
+    retry_answer_id: Optional[str] = None
     session_id: str
     interview_type: str
     interview_level: str

@@ -1,11 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { UploadCloud, CheckCircle2, RotateCcw } from "lucide-react";
 import { motion, AnimatePresence } from "../lib/motion";
-import axios from "axios";
-import { getApiBase, getWsBase } from "../lib/apiConfig";
+import { type AnalysisResult, api, getApiBase } from "../lib/apiConfig";
 import CategoryCards from "./CategoryCards";
+import SessionActions from "./SessionActions";
 import TelemetrySection from "./TelemetrySection";
 
 export default function CompareDashboard() {
@@ -14,20 +14,29 @@ export default function CompareDashboard() {
 
   const [isUploading, setIsUploading] = useState(false);
 
+  const [error, setError] = useState("");
+  const active = useRef<AbortController | null>(null);
+  useEffect(() => () => active.current?.abort(), []);
+
   // State for A
   const [statusA, setStatusA] = useState("");
   const [progressA, setProgressA] = useState(0);
   const [completeA, setCompleteA] = useState(false);
-  const [resultsA, setResultsA] = useState<any>(null);
+  const [resultsA, setResultsA] = useState<AnalysisResult | null>(null);
 
   // State for B
   const [statusB, setStatusB] = useState("");
   const [progressB, setProgressB] = useState(0);
   const [completeB, setCompleteB] = useState(false);
-  const [resultsB, setResultsB] = useState<any>(null);
+  const [resultsB, setResultsB] = useState<AnalysisResult | null>(null);
 
   const startComparison = async () => {
     if (!fileA || !fileB) return;
+    active.current?.abort();
+    const controller = new AbortController();
+    active.current = controller;
+    const signal = controller.signal;
+    setError("");
     setIsUploading(true);
     setCompleteA(false);
     setCompleteB(false);
@@ -43,66 +52,40 @@ export default function CompareDashboard() {
       setStatus: (msg: string) => void,
       setProgress: (p: number) => void,
       setComplete: (c: boolean) => void,
-      setResults: (r: any) => void
+      setResults: (r: AnalysisResult) => void
     ) => {
       const formData = new FormData();
       formData.append("file", file);
 
       try {
-        const res = await axios.post(`${getApiBase()}/api/analyze`, formData, {
+        const res = await api.post(`${getApiBase()}/api/analyze`, formData, {
+          signal,
           onUploadProgress: (p) => {
             if (p.total) setProgress(Math.floor(((p.loaded * 100) / p.total) * 0.1));
           },
         });
         const sid = res.data.session_id;
 
-        const ws = new WebSocket(`${getWsBase()}/api/ws/status/${sid}`);
-        ws.onmessage = async (event) => {
-          try {
-            const data = JSON.parse(event.data);
-            setStatus(data.status);
-            setProgress(data.progress);
-            if (data.progress === 100) {
-              try {
-                const detailRes = await axios.get(`${getApiBase()}/api/analysis/${sid}`);
-                setResults(detailRes.data);
-              } catch (fetchErr) {
-                console.warn("Failed to fetch detailed results:", fetchErr);
-              }
-              setComplete(true);
-              ws.close();
-            }
-          } catch (parseErr) {
-            console.warn("Error parsing WS message:", parseErr);
+        // Poll both status resources. Never render scores until both results exist.
+        for (let i = 0; i < 600 && !signal.aborted; i++) {
+          const { data } = await api.get(`${getApiBase()}/api/analysis/${sid}`, { signal, timeout: 15000 });
+          if (signal.aborted) return;
+          if (data.status === "failed") throw new Error("Analysis failed");
+          setProgress(data.progress);
+          setStatus(data.message);
+          if (["completed", "partial"].includes(data.status)) {
+            setResults(data);
+            setComplete(true);
+            return;
           }
-        };
-
-        ws.onerror = async () => {
-          // Fallback polling if WebSocket is unavailable
-          for (let i = 0; i < 45; i++) {
-            await new Promise((r) => setTimeout(r, 2000));
-            try {
-              const detailRes = await axios.get(`${getApiBase()}/api/analysis/${sid}`);
-              if (detailRes.data.status === "completed") {
-                setResults(detailRes.data);
-                setProgress(100);
-                setStatus("Analysis Complete");
-                setComplete(true);
-                break;
-              } else if (detailRes.data.status === "failed") {
-                setStatus(detailRes.data.error || "Analysis failed.");
-                break;
-              } else {
-                setProgress(detailRes.data.progress || 50);
-                setStatus(detailRes.data.message || "Processing...");
-              }
-            } catch {
-              // Retry on next cycle
-            }
-          }
-        };
+          await new Promise((resolve) => setTimeout(resolve, 3000));
+        }
+        if (!signal.aborted) throw new Error("Analysis timed out");
       } catch {
-        setStatus("Analysis failed.");
+        if (signal.aborted) return;
+        controller.abort();
+        setIsUploading(false);
+        setError("Comparison unavailable. Check that both recordings contain audible speech and retry.");
       }
     };
 
@@ -120,6 +103,7 @@ export default function CompareDashboard() {
       transition={{ duration: 0.3 }}
       className="w-full flex flex-col gap-8 max-w-6xl mx-auto"
     >
+      {error && <p role="alert" className="text-amber-300">{error}</p>}
       <header className="border-b border-white/[0.07] pb-5">
         <div className="flex items-center gap-2 mb-1.5">
           <span className="text-[10px] font-mono tracking-widest text-emerald-400/90 uppercase font-semibold">
@@ -287,10 +271,10 @@ export default function CompareDashboard() {
                 <div className="p-6 rounded-2xl border border-white/[0.07] bg-zinc-950/70 backdrop-blur-xl flex flex-col items-center justify-center text-center">
                   <span className="text-[10px] font-mono text-white/40 uppercase tracking-widest mb-1">Overall Performance</span>
                   <div className="text-5xl font-mono font-bold text-white mb-2">
-                    {resultsA?.overall_score ?? 85}
+                    {resultsA?.overall_score ?? "N/A"}
                   </div>
                   <span className="text-emerald-400 bg-emerald-500/15 border border-emerald-500/30 px-3 py-0.5 rounded-full text-xs font-medium">
-                    {resultsA?.assessment_text || "Exemplary Delivery"}
+                    {resultsA?.status === "partial" ? "Partial assessment" : resultsA?.assessment_text || "Insufficient evidence"}
                   </span>
                 </div>
 
@@ -303,6 +287,10 @@ export default function CompareDashboard() {
                   </div>
                 )}
 
+                {resultsA ? <SessionActions label="recording A results" sessionId={resultsA.session_id} onDeleted={() => {
+                  setResultsA(null);
+                  setFileA(null);
+                }} /> : <p role="status">Recording A results deleted.</p>}
                 <CategoryCards categories={resultsA?.categories} />
                 <TelemetrySection
                   telemetry={resultsA?.telemetry}
@@ -320,10 +308,10 @@ export default function CompareDashboard() {
                 <div className="p-6 rounded-2xl border border-white/[0.07] bg-zinc-950/70 backdrop-blur-xl flex flex-col items-center justify-center text-center">
                   <span className="text-[10px] font-mono text-white/40 uppercase tracking-widest mb-1">Overall Performance</span>
                   <div className="text-5xl font-mono font-bold text-white mb-2">
-                    {resultsB?.overall_score ?? 72}
+                    {resultsB?.overall_score ?? "N/A"}
                   </div>
                   <span className="text-amber-400 bg-amber-500/15 border border-amber-500/30 px-3 py-0.5 rounded-full text-xs font-medium">
-                    {resultsB?.assessment_text || "Competent Delivery"}
+                    {resultsB?.status === "partial" ? "Partial assessment" : resultsB?.assessment_text || "Insufficient evidence"}
                   </span>
                 </div>
 
@@ -336,6 +324,10 @@ export default function CompareDashboard() {
                   </div>
                 )}
 
+                {resultsB ? <SessionActions label="recording B results" sessionId={resultsB.session_id} onDeleted={() => {
+                  setResultsB(null);
+                  setFileB(null);
+                }} /> : <p role="status">Recording B results deleted.</p>}
                 <CategoryCards categories={resultsB?.categories} />
                 <TelemetrySection
                   telemetry={resultsB?.telemetry}
@@ -349,6 +341,8 @@ export default function CompareDashboard() {
               <button
                 onClick={() => {
                   setIsUploading(false);
+                  setCompleteA(false);
+                  setCompleteB(false);
                   setFileA(null);
                   setFileB(null);
                   setResultsA(null);

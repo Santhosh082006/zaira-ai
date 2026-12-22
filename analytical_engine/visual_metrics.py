@@ -80,7 +80,7 @@ def evaluate_visual_performance(
         excess = hm_rate - m_max
         # Gentle observational adjustment (not a steep punitive collapse)
         posture_score = max(76.0, 94.0 - (excess * 0.35))
-        bl_assessment = f"You demonstrated active, expressive head movement while speaking ({hm_rate:.1f} movements/min). Head movement is a natural aspect of animated delivery; channeling movement purposefully can help emphasize key points without distracting motion."
+        bl_assessment = f"You demonstrated active, expressive head movement while speaking ({hm_rate:.1f} movements/min). Head movement is a natural aspect of animated delivery; using intentional movement can help emphasize key points without distracting motion."
         bl_went_well = "Your visual delivery was active, expressive, and continuously engaged with the camera."
         bl_improv = "Make head movement intentional rather than continuous, pausing movement during core statements to anchor attention."
         bl_rec = "Don't try to stay completely still. Use head movement when it naturally emphasizes a point, and maintain steady posture when delivering core takeaways."
@@ -131,7 +131,7 @@ def evaluate_visual_performance(
     else:
         eng_assessment = (
             f"Your face was detected in {face_ratio:.0%} of the analyzed frames, dipping out of camera framing at points. "
-            "Keeping yourself continuously centered ensures clear visual connection (evaluates camera presence, not eye contact)."
+            "This metric describes face visibility within the camera frame."
         )
         eng_went_well = f"Face visibility was captured during {face_ratio:.0%} of the analyzed portion."
         eng_improv = "Keep your face continuously framed within the camera viewport throughout your delivery."

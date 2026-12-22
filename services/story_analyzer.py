@@ -136,7 +136,7 @@ def extract_story_facts(transcript: str, person_name: str) -> dict[str, Any]:
         if is_valid:
             return parsed
     except Exception as e:
-        print(f"LLM story extraction unavailable or failed ({e}), using evidence-based heuristic story extractor.")
+        print(f"Story extraction unavailable ({type(e).__name__}). Using heuristic extraction.")
 
     return _deterministic_story_extraction(transcript, person_name)
 

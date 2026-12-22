@@ -1,5 +1,7 @@
 # High-Level Design (HLD)
 
+> Historical design. See the [engineering report](audit/REPORT.md) for the local API, current storage model and deployment limits.
+
 ## Project Title
 **Zaira AI — Adaptive AI Interviewer**
 

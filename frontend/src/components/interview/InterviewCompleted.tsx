@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useState, useEffect } from "react";
+import SessionActions from "../SessionActions";
 import {
   CheckCircle2,
   AlertCircle,
@@ -17,7 +18,6 @@ import {
   Lightbulb,
   Check,
   FileText,
-  Loader2,
 } from "lucide-react";
 import { fetchInterviewReport, InterviewReport } from "../../lib/interviewApi";
 
@@ -46,10 +46,9 @@ export function InterviewCompleted({ sessionId, onReset }: InterviewCompletedPro
         if (isMounted) {
           setReport(data);
         }
-      } catch (err: unknown) {
-        console.warn("Could not load cumulative report from server:", err);
+      } catch {
         if (isMounted) {
-          setError("Failed to load detailed report. Displaying summary session data.");
+          setError("Could not load your report. Check your connection or export the session below.");
         }
       } finally {
         if (isMounted) {
@@ -116,10 +115,11 @@ export function InterviewCompleted({ sessionId, onReset }: InterviewCompletedPro
         <div className="space-y-2">
           <h2 className="text-2xl md:text-3xl font-bold tracking-tight text-white">Interview Completed</h2>
           <p className="text-white/50 max-w-md mx-auto text-xs md:text-sm leading-relaxed">
-            All responses, speech telemetry, and competency markers have been processed.
+            You can start another interview when you are ready.
           </p>
           {error && <p className="text-xs text-amber-400/80">{error}</p>}
         </div>
+        {sessionId && <SessionActions sessionId={sessionId} onDeleted={onReset} />}
         <button
           onClick={onReset}
           className="bg-white text-black hover:bg-white/90 px-8 py-3 rounded-xl font-semibold transition-all inline-flex items-center gap-2 text-sm shadow-lg hover:-translate-y-0.5 active:translate-y-0"
@@ -542,6 +542,7 @@ export function InterviewCompleted({ sessionId, onReset }: InterviewCompletedPro
         </div>
       )}
 
+      {sessionId && <SessionActions sessionId={sessionId} onDeleted={onReset} />}
       {/* Bottom Sticky Action Bar */}
       <div className="p-6 rounded-3xl border border-white/[0.08] bg-zinc-950/90 backdrop-blur-2xl flex flex-col sm:flex-row items-center justify-between gap-4 print:hidden">
         <div className="space-y-0.5 text-center sm:text-left">

@@ -59,6 +59,7 @@ export default function CandidatePreviewPage() {
   const [statusText, setStatusText] = useState<string>("Loading candidate model...");
   const [savedViews, setSavedViews] = useState<Record<string, boolean>>({});
   const [isExportingAll, setIsExportingAll] = useState<boolean>(false);
+  const [interviewer, setInterviewer] = useState(false);
   const [viewMode, setViewMode] = useState<"static" | "live">("static");
   const [simState, setSimState] = useState<"idle" | "listening" | "thinking">("idle");
 
@@ -90,10 +91,8 @@ export default function CandidatePreviewPage() {
   };
 
   useEffect(() => {
-    const handleSwitch = (e: any) => {
-      if (e.detail && PRESETS[e.detail as AnglePreset]) {
-        switchPreset(e.detail as AnglePreset);
-      }
+    const handleSwitch = (e: Event) => {
+      if (e instanceof CustomEvent && Object.hasOwn(PRESETS, e.detail)) switchPreset(e.detail);
     };
     window.addEventListener("switch-preset", handleSwitch);
     return () => window.removeEventListener("switch-preset", handleSwitch);
@@ -194,8 +193,8 @@ export default function CandidatePreviewPage() {
                     m.transparent = true;
                     m.alphaTest = 0.28;
                     m.depthWrite = true;
-                    (m as any).side = THREE.DoubleSide;
-                    (m as any).roughness = 0.48;
+                    (m as THREE.MeshStandardMaterial).side = THREE.DoubleSide;
+                    (m as THREE.MeshStandardMaterial).roughness = 0.48;
                   } else if (mName.includes("high-poly") || mName.includes("eye")) {
                     const std = m as THREE.MeshStandardMaterial;
                     const phys = new THREE.MeshPhysicalMaterial({
@@ -216,8 +215,8 @@ export default function CandidatePreviewPage() {
                       mesh.material = phys;
                     }
                   } else if (mName.includes("body") || mName.includes("skin")) {
-                    (m as any).roughness = (m as any).roughnessMap ? 1.0 : 0.72;
-                    (m as any).metalness = 0.0;
+                    (m as THREE.MeshStandardMaterial).roughness = (m as THREE.MeshStandardMaterial).roughnessMap ? 1.0 : 0.72;
+                    (m as THREE.MeshStandardMaterial).metalness = 0.0;
                   }
                 });
               }
@@ -241,9 +240,9 @@ export default function CandidatePreviewPage() {
 
           setModelLoaded(true);
           setStatusText("Candidate model ready. Review all 5 angles below.");
-        } catch (e: any) {
+        } catch (e) {
           console.error("Error setting up candidate model:", e);
-          setStatusText("Setup error: " + (e?.message || String(e)));
+          setStatusText("Setup error: " + (e instanceof Error ? e.message : String(e)));
         }
       },
       (xhr) => {
@@ -282,22 +281,11 @@ export default function CandidatePreviewPage() {
     const canvas = canvasRef.current;
     if (!canvas) return;
 
-    const dataUrl = canvas.toDataURL("image/png");
-    try {
-      const res = await fetch("http://localhost:8000/api/candidate/save-preview", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          name: `candidate_view_${presetKey}`,
-          image_base64: dataUrl,
-        }),
-      });
-      if (res.ok) {
-        setSavedViews((prev) => ({ ...prev, [presetKey]: true }));
-      }
-    } catch (e) {
-      console.error("Failed to post preview:", e);
-    }
+    const link = document.createElement("a");
+    link.href = canvas.toDataURL("image/png");
+    link.download = `candidate_view_${presetKey}.png`;
+    link.click();
+    setSavedViews((prev) => ({ ...prev, [presetKey]: true }));
   };
 
   const captureAllFiveViews = async () => {
@@ -312,7 +300,7 @@ export default function CandidatePreviewPage() {
 
     switchPreset("front");
     setIsExportingAll(false);
-    setStatusText("All 5 preview angles successfully rendered and saved!");
+    setStatusText("Requested five PNG downloads. Check browser downloads and permissions.");
   };
 
   return (
@@ -323,11 +311,11 @@ export default function CandidatePreviewPage() {
           <div className="flex items-center gap-2">
             <span className="w-2.5 h-2.5 rounded-full bg-teal-400 animate-pulse" />
             <h1 className="text-xl font-bold font-mono tracking-tight text-white">
-              Zaira AI — Digital Human Candidate Preview (MPFB / CC0)
+              Zaira AI — Digital Human Candidate Preview (MPFB)
             </h1>
           </div>
           <p className="text-xs text-zinc-400 mt-1">
-            Free & Open-Source Rigged 3D Female Character • High-Fidelity ARKit 52 Blendshapes • CC0 Commercial
+            Free & Open-Source Rigged 3D Female Character • High-Fidelity ARKit 52 Blendshapes • Review model licensing before distribution
           </p>
         </div>
 
@@ -385,6 +373,7 @@ export default function CandidatePreviewPage() {
           <div className="lg:col-span-8 bg-black/70 rounded-3xl border border-white/10 overflow-hidden relative shadow-2xl h-[560px]">
             <Zaira3DAvatar
               isSpeaking={avatarVoice.isSpeaking}
+              isPaused={avatarVoice.isPaused}
               isListening={!avatarVoice.isSpeaking && simState === "listening"}
               isThinking={!avatarVoice.isSpeaking && simState === "thinking"}
               analyserNode={avatarVoice.analyserNode}
@@ -394,15 +383,20 @@ export default function CandidatePreviewPage() {
               speechGeneration={avatarVoice.speechGeneration}
               activeWord={avatarVoice.activeWord}
               mode="hero"
-              modelUrl={CANDIDATE_MODEL_URL}
+              key={interviewer ? "interviewer" : "candidate"}
+              modelUrl={interviewer ? undefined : CANDIDATE_MODEL_URL}
             />
           </div>
 
           <div className="lg:col-span-4 space-y-4">
             <div className="p-4 rounded-2xl bg-zinc-950/70 border border-white/10 space-y-3">
               <h2 className="text-xs font-mono font-bold uppercase tracking-wider text-teal-400">
-                State Machine Controls
+                Animation controls
               </h2>
+              <label className="flex items-center gap-2 text-sm">
+                <input type="checkbox" checked={interviewer} onChange={e => setInterviewer(e.target.checked)} />
+                Preview interview model
+              </label>
               <div className="grid grid-cols-3 gap-2 text-xs font-mono">
                 <button
                   data-testid="state-idle"
@@ -615,8 +609,8 @@ export default function CandidatePreviewPage() {
               <li>• Base: MakeHuman Community / MPFB</li>
               <li>• Attire: Professional dark female suit</li>
               <li>• Rig: 66 facial blendshapes + visemes</li>
-              <li>• License: CC0 / CC-BY (100% Free & Open)</li>
-              <li>• Status: Isolated preview (Not integrated)</li>
+              <li>• License: Verify the source of each asset</li>
+              <li>• Status: Preview model (separate from interviewer)</li>
             </ul>
           </div>
         </div>

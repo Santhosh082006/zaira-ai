@@ -9,7 +9,6 @@ import {
   Sparkles,
   ArrowRight,
   CheckCircle,
-  Volume2,
   CheckCircle2,
   AlertCircle,
   FileText,
@@ -451,7 +450,7 @@ export function InterviewConfig({
                 <input
                   ref={resumeFileInputRef}
                   type="file"
-                  accept=".pdf,.docx,.doc,.txt,.md"
+                  accept=".pdf,.docx,.txt,.md"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f) processResumeFile(f);
@@ -651,7 +650,7 @@ export function InterviewConfig({
                 <input
                   ref={jdFileInputRef}
                   type="file"
-                  accept=".pdf,.docx,.doc,.txt,.md"
+                  accept=".pdf,.docx,.txt,.md"
                   onChange={(e) => {
                     const f = e.target.files?.[0];
                     if (f) processJdFile(f);

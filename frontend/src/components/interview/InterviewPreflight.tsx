@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertCircle, ArrowLeft, ArrowRight, Camera, CheckCircle2, Mic, VideoOff } from "lucide-react";
 
 type DeviceResult = "unchecked" | "passed" | "failed";
@@ -16,31 +16,34 @@ export function InterviewPreflight({ onContinue, onBack }: { onContinue: (stream
   const [error, setError] = useState<string | null>(null);
   const [checking, setChecking] = useState(false);
 
-  const stopAnalyzer = () => {
+  const generation = useRef(0);
+  const stopAnalyzer = useCallback(() => {
     if (frameRef.current !== null) cancelAnimationFrame(frameRef.current);
     frameRef.current = null;
     if (contextRef.current) {
       void contextRef.current.close();
       contextRef.current = null;
     }
-  };
+  }, []);
 
-  const releaseStreams = () => {
+  const releaseStreams = useCallback(() => {
+    generation.current++;
     stopAnalyzer();
     streamsRef.current.forEach((stream) => stream.getTracks().forEach((track) => track.stop()));
     streamsRef.current = [];
     if (videoRef.current) videoRef.current.srcObject = null;
-  };
+  }, [stopAnalyzer]);
 
   const stopStreams = () => {
     releaseStreams();
     setAudioLevel(0);
   };
 
-  useEffect(() => () => releaseStreams(), []);
+  useEffect(() => () => releaseStreams(), [releaseStreams]);
 
   const runChecks = async () => {
     stopStreams();
+    const check = generation.current;
     setError(null);
     setChecking(true);
     setCameraResult("unchecked");
@@ -50,14 +53,23 @@ export function InterviewPreflight({ onContinue, onBack }: { onContinue: (stream
     let micStream: MediaStream | null = null;
     try {
       cameraStream = await navigator.mediaDevices.getUserMedia({ video: { width: 640, height: 360 } });
+      if (generation.current !== check) {
+        cameraStream.getTracks().forEach(track => track.stop());
+        return;
+      }
       streamsRef.current.push(cameraStream);
       setCameraResult("passed");
       if (videoRef.current) videoRef.current.srcObject = cameraStream;
     } catch {
       setCameraResult("failed");
     }
+    if (generation.current !== check) return;
     try {
       micStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (generation.current !== check) {
+        micStream.getTracks().forEach(track => track.stop());
+        return;
+      }
       streamsRef.current.push(micStream);
       setMicResult("passed");
       const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;

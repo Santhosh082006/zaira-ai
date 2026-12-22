@@ -100,7 +100,7 @@ class TestEvidenceGroundedAssessment(unittest.TestCase):
             profile=self.profile
         )
 
-        all_text = json.dumps(eval_data).lower()
+        all_text = json.dumps(eval_data).lower().replace("does not measure eye gaze, eye contact", "").replace("not eye contact", "")
 
         # MUST NOT contain unsupported claims
         unsupported_claims = [
@@ -199,7 +199,11 @@ class TestEvidenceGroundedAssessment(unittest.TestCase):
 
         # Must mention face visibility, NEVER eye contact
         self.assertIn("face visibility", eng["assessment"].lower())
-        self.assertNotIn("eye contact", json.dumps(eng).lower())
+        # A limitation notice is required by test_scoring_fairness_and_integrity.
+        # Reject claims of measured gaze while allowing an explicit disclaimer.
+        self.assertNotIn("eye contact", json.dumps(eng).lower()
+                         .replace("does not measure eye gaze, eye contact", "")
+                         .replace("not eye contact", ""))
 
     # ── TEST 5: Story Quality evaluates specificity, not credibility ─────────
     def test_story_quality_evaluates_structure_not_credibility(self):

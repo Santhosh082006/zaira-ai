@@ -40,17 +40,17 @@ class MediaProcessor:
         
         ffmpeg_exe = get_ffmpeg_binary()
         cmd = [
-            ffmpeg_exe, "-y", "-i", audio_path,
+            ffmpeg_exe, "-nostdin", "-y", "-protocol_whitelist", "file", "-i", audio_path, "-t", "601", "-vn",
             "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le",
             out_path
         ]
         
         try:
-            result = subprocess.run(cmd, capture_output=True, text=True, check=True)
-        except subprocess.CalledProcessError as e:
+            result = subprocess.run(cmd, capture_output=True, text=True, check=True, timeout=60)
+        except (subprocess.SubprocessError, OSError, UnicodeError) as e:
             if os.path.exists(out_path):
                 os.remove(out_path)
-            raise ValueError(f"FFmpeg normalization failed: {e.stderr}")
+            raise ValueError("Audio conversion failed or timed out.") from e
             
         return out_path
 
@@ -65,6 +65,9 @@ class MediaProcessor:
             
             duration = self._get_audio_duration(normalized_path)
             
+            if duration > 600:
+                raise ValueError("Recording exceeds 10 minutes.")
+
             # 1. Transcription
             if self.mock_transcription:
                 transcript = "This is a deterministic mocked transcript. I solved the problem very well and communicated clearly."

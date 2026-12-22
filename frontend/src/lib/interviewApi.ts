@@ -1,5 +1,5 @@
 import axios from "axios";
-import { getApiBase } from "./apiConfig";
+import { api, getApiBase } from "./apiConfig";
 
 export interface InterviewStartRequest {
   interview_type: string;
@@ -143,9 +143,9 @@ export interface AnswerSubmissionResponse {
   transcription_error_details?: string | null;
   is_revision?: boolean;
   revision_delta?: RevisionDelta | null;
-  speech_metrics?: Record<string, any>;
-  visual_metrics?: Record<string, any>;
-  language_metrics?: Record<string, any>;
+  speech_metrics?: Record<string, number | string | boolean | null>;
+  visual_metrics?: Record<string, number | string | boolean | null>;
+  language_metrics?: Record<string, number | string | boolean | null>;
   interview_progress?: number;
   decision: {
     decision_type: string;
@@ -168,7 +168,7 @@ const getInterviewApiBase = () => `${getApiBase()}/api/interview`;
 
 export const startInterview = async (req: InterviewStartRequest): Promise<InterviewStartResponse> => {
   try {
-    const res = await axios.post(`${getInterviewApiBase()}/start`, req, { timeout: 60000 });
+    const res = await api.post(`${getInterviewApiBase()}/start`, req, { timeout: 60000 });
     return res.data;
   } catch (err: unknown) {
     if (axios.isAxiosError(err)) {
@@ -194,12 +194,12 @@ export const startInterview = async (req: InterviewStartRequest): Promise<Interv
 };
 
 export const submitAnswerRest = async (req: AnswerSubmission): Promise<AnswerSubmissionResponse> => {
-  const res = await axios.post(`${getInterviewApiBase()}/answer`, req);
+  const res = await api.post(`${getInterviewApiBase()}/answer`, req);
   return res.data;
 };
 
 export const getInterviewState = async (sessionId: string): Promise<InterviewState> => {
-  const res = await axios.get(`${getInterviewApiBase()}/state/${sessionId}`);
+  const res = await api.get(`${getInterviewApiBase()}/state/${sessionId}`);
   return res.data;
 };
 
@@ -213,7 +213,7 @@ export const submitMediaAnswerRest = async (
   formData.append("question_id", questionId);
   formData.append("file", file, filename);
 
-  const res = await axios.post(`${getInterviewApiBase()}/${sessionId}/answer/media`, formData, {
+  const res = await api.post(`${getInterviewApiBase()}/${sessionId}/answer/media`, formData, {
     headers: {
       "Content-Type": "multipart/form-data",
     },
@@ -233,7 +233,7 @@ export interface AvatarTokenResponse {
 
 export const getAvatarSessionToken = async (): Promise<AvatarTokenResponse> => {
   try {
-    const res = await axios.post(`${getInterviewApiBase()}/avatar/token`);
+    const res = await api.post(`${getInterviewApiBase()}/avatar/token`);
     return res.data;
   } catch (err: unknown) {
     return {
@@ -257,10 +257,10 @@ export interface PcmAudioResponse {
 export const fetchQuestionPcmAudio = async (
   text: string,
   voice: string = "en-US-AvaNeural",
-  rate: string = "-3%"
+  rate: string = "-12%"
 ): Promise<PcmAudioResponse | null> => {
   try {
-    const res = await axios.post(`${getInterviewApiBase()}/tts`, {
+    const res = await api.post(`${getInterviewApiBase()}/tts`, {
       text,
       voice,
       rate,
@@ -268,8 +268,8 @@ export const fetchQuestionPcmAudio = async (
       audio_format: "pcm24k",
     });
     return res.data as PcmAudioResponse;
-  } catch (err: unknown) {
-    console.warn("PCM audio fetch error:", err);
+  } catch {
+    console.warn("PCM audio unavailable.");
     return null;
   }
 };
@@ -283,10 +283,10 @@ export interface TimedAudioResponse {
 export const fetchQuestionTimedAudio = async (
   text: string,
   voice: string = "en-US-AvaNeural",
-  rate: string = "-3%"
+  rate: string = "-12%"
 ): Promise<TimedAudioResponse | null> => {
   try {
-    const res = await axios.post(
+    const res = await api.post(
       `${getInterviewApiBase()}/tts`,
       { text, voice, rate, conversational_flow: true, audio_format: "mp3_timings" },
       { timeout: 15000 }
@@ -303,8 +303,8 @@ export const fetchQuestionTimedAudio = async (
       wordTimings: Array.isArray(data.word_timings) ? data.word_timings : [],
       spokenText: data.spoken_text || text,
     };
-  } catch (err: unknown) {
-    console.warn("Timed TTS audio fetch failed, falling back to plain MP3/SpeechSynthesis:", err);
+  } catch {
+    console.warn("Timed TTS unavailable. Trying plain MP3 or browser speech.");
     return null;
   }
 };
@@ -312,17 +312,17 @@ export const fetchQuestionTimedAudio = async (
 export const fetchQuestionAudio = async (
   text: string,
   voice: string = "en-US-AvaNeural",
-  rate: string = "-3%"
+  rate: string = "-12%"
 ): Promise<Blob | null> => {
   try {
-    const res = await axios.post(
+    const res = await api.post(
       `${getInterviewApiBase()}/tts`,
       { text, voice, rate, conversational_flow: true },
       { responseType: "blob", timeout: 12000 }
     );
     return res.data as Blob;
-  } catch (err: unknown) {
-    console.warn("TTS audio fetch failed, falling back to browser SpeechSynthesis:", err);
+  } catch {
+    console.warn("TTS unavailable. Trying browser speech.");
     return null;
   }
 };
@@ -339,7 +339,7 @@ export const retryAnswerRest = async (
   sessionId: string,
   questionId: string
 ): Promise<RetryAnswerResponse> => {
-  const res = await axios.post(`${getInterviewApiBase()}/retry`, {
+  const res = await api.post(`${getInterviewApiBase()}/retry`, {
     session_id: sessionId,
     question_id: questionId,
   });
@@ -400,7 +400,7 @@ export interface InterviewReport {
 }
 
 export const fetchInterviewReport = async (sessionId: string): Promise<InterviewReport> => {
-  const res = await axios.get(`${getInterviewApiBase()}/${sessionId}/report`);
+  const res = await api.get(`${getInterviewApiBase()}/${sessionId}/report`);
   return res.data as InterviewReport;
 };
 
@@ -417,7 +417,7 @@ export interface ResumeParseResult {
 export const parseResumeFile = async (file: File): Promise<ResumeParseResult> => {
   const formData = new FormData();
   formData.append("file", file);
-  const res = await axios.post(`${getInterviewApiBase()}/parse-resume`, formData, {
+  const res = await api.post(`${getInterviewApiBase()}/parse-resume`, formData, {
     headers: {
       "Content-Type": "multipart/form-data",
     },

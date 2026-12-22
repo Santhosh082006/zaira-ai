@@ -207,10 +207,11 @@ def call_llm(
         "ollama":     _call_ollama,
     }
 
-    if provider in ("openai", "ollama"):
+    # Only auto mode authorizes sending the same prompt to multiple providers.
+    if provider in dispatch:
         return dispatch[provider](prompt, system_prompt, on_chunk=on_chunk)
 
-    if provider not in ("auto", *_FALLBACK_ORDER):
+    if provider != "auto":
         raise ValueError(
             f"Unknown LLM_PROVIDER: '{provider}'. "
             "Valid options are: auto, gemini, groq, openrouter, openai, ollama."

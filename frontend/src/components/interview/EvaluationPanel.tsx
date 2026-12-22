@@ -722,7 +722,7 @@ export function EvaluationPanel({
             Multi-Modal Speech & Visual Telemetry
           </div>
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
-            {lastAnswerResult.speech_metrics?.wpm !== undefined && (
+            {typeof lastAnswerResult.speech_metrics?.wpm === "number" && (
               <div className="p-2.5 bg-white/[0.02] rounded-lg border border-white/[0.05]">
                 <div className="text-[10px] text-white/40 font-mono">Speaking Rate</div>
                 <div className="font-mono text-white text-sm mt-0.5">
@@ -730,7 +730,7 @@ export function EvaluationPanel({
                 </div>
               </div>
             )}
-            {lastAnswerResult.speech_metrics?.pause_ratio !== undefined && (
+            {typeof lastAnswerResult.speech_metrics?.pause_ratio === "number" && (
               <div className="p-2.5 bg-white/[0.02] rounded-lg border border-white/[0.05]">
                 <div className="text-[10px] text-white/40 font-mono">Pause Ratio</div>
                 <div className="font-mono text-white text-sm mt-0.5">
@@ -738,7 +738,7 @@ export function EvaluationPanel({
                 </div>
               </div>
             )}
-            {lastAnswerResult.visual_metrics?.face_presence_ratio !== undefined && (
+            {typeof lastAnswerResult.visual_metrics?.face_presence_ratio === "number" && (
               <div className="p-2.5 bg-white/[0.02] rounded-lg border border-white/[0.05]">
                 <div className="text-[10px] text-white/40 font-mono">Face Presence</div>
                 <div className="font-mono text-white text-sm mt-0.5">
@@ -746,7 +746,7 @@ export function EvaluationPanel({
                 </div>
               </div>
             )}
-            {lastAnswerResult.visual_metrics?.posture_shifts !== undefined && (
+            {typeof lastAnswerResult.visual_metrics?.posture_shifts === "number" && (
               <div className="p-2.5 bg-white/[0.02] rounded-lg border border-white/[0.05]">
                 <div className="text-[10px] text-white/40 font-mono">Posture Shifts</div>
                 <div className="font-mono text-white text-sm mt-0.5">

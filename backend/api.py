@@ -1,12 +1,16 @@
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import os
-import shutil
+import logging
+import re
+import tempfile
+from pathlib import Path
+from fastapi import Request, Response
 import uuid
 from typing import Optional, Dict, Any
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, Form, BackgroundTasks, HTTPException
+from fastapi import FastAPI, WebSocket, WebSocketDisconnect, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
 import sys
 
 # Ensure the root project directory is in the path for module imports
@@ -14,17 +18,19 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.append(ROOT_DIR)
 
 from dotenv import load_dotenv
-load_dotenv(os.path.join(ROOT_DIR, ".env"), override=True)
+load_dotenv(os.path.join(ROOT_DIR, ".env"), override=False)
 
 # Set writable MPLCONFIGDIR to prevent font-cache hang on Windows
 mpl_dir = os.path.join(ROOT_DIR, ".cache", "matplotlib")
 os.makedirs(mpl_dir, exist_ok=True)
 os.environ["MPLCONFIGDIR"] = mpl_dir
 
+from backend.access import RequestLimits, ORIGINS, STORE, grant, require_access, authorized, expired_sessions, revoke
+from backend.uploads import stage_media
 from services.media_utils import ensure_ffmpeg_in_path
 ensure_ffmpeg_in_path()
 
-from core.constants import VIDEO_DIR, AUDIO_DIR, INSUFFICIENT_DATA
+from core.constants import AUDIO_DIR
 from processors.ingestion.video_demuxer import demux_video_to_audio
 from services.speech_to_text import transcribe_audio, load_whisper_model
 from services.speech_features import extract_speech_features
@@ -35,55 +41,52 @@ from analytical_engine.evaluator import (
     calculate_overall_communication_score,
 )
 
-from backend.routes.interview import router as interview_router
+from backend.routes.interview import router as interview_router, session_service
 from backend.routes.interview_ws import ws_router as interview_ws_router
 
-app = FastAPI(title="TruthLens AI 2.0 Real API")
+@asynccontextmanager
+async def lifespan(app):
+    global ANALYSIS_QUEUE
+    ANALYSIS_QUEUE = asyncio.Queue(maxsize=8)
+    await start_analysis_workers()
+    cleanup = asyncio.create_task(retention_loop())
+    try:
+        yield
+    finally:
+        cleanup.cancel()
+        await asyncio.gather(cleanup, return_exceptions=True)
+        await stop_analysis_workers()
+
+
+app = FastAPI(title="Zaira and TruthLens API", lifespan=lifespan)
 
 app.include_router(interview_router)
 app.include_router(interview_ws_router)
 
+app.add_middleware(RequestLimits)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
-class ConnectionManager:
-    def __init__(self):
-        self.active_connections: Dict[str, WebSocket] = {}
-
-    async def connect(self, websocket: WebSocket, session_id: str):
-        await websocket.accept()
-        self.active_connections[session_id] = websocket
-
-    def disconnect(self, session_id: str):
-        if session_id in self.active_connections:
-            del self.active_connections[session_id]
-
-    async def send_status(self, session_id: str, message: str, progress: int):
-        if session_id in self.active_connections:
-            await self.active_connections[session_id].send_json({
-                "status": message,
-                "progress": progress
-            })
-
-manager = ConnectionManager()
-
-# Session storage for video analysis results
-CHECKPOINT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".sessions")
-os.makedirs(CHECKPOINT_DIR, exist_ok=True)
+logger = logging.getLogger(__name__)
+CHECKPOINT_DIR = str(STORE)
 analysis_sessions: Dict[str, Dict[str, Any]] = {}
 
+
 def _save_session_checkpoint(session_id: str, data: dict):
+    path = STORE / f"analysis_{session_id}.json"
+    tmp = tempfile.NamedTemporaryFile(dir=STORE, delete=False, mode="w", encoding="utf-8")
     try:
-        path = os.path.join(CHECKPOINT_DIR, f"analysis_{session_id}.json")
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, default=str)
-    except Exception as e:
-        print(f"Warning: Failed to save checkpoint for analysis session {session_id}: {e}")
+        with tmp:
+            json.dump(data, tmp, default=str, allow_nan=False)
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
 
 def _load_session_checkpoint(session_id: str) -> Optional[dict]:
     path = os.path.join(CHECKPOINT_DIR, f"analysis_{session_id}.json")
@@ -92,7 +95,7 @@ def _load_session_checkpoint(session_id: str) -> Optional[dict]:
             with open(path, "r", encoding="utf-8") as f:
                 return json.load(f)
         except Exception as e:
-            print(f"Warning: Failed to load checkpoint for analysis session {session_id}: {e}")
+            logger.warning("Checkpoint unavailable (%s)", type(e).__name__)
             return None
     return None
 
@@ -101,8 +104,8 @@ async def health_check():
     return {"status": "FastAPI Real Pipeline is running."}
 
 # Bounded worker queue to prevent concurrent CPU exhaustion during heavy Whisper/MediaPipe inference
-ANALYSIS_QUEUE: asyncio.Queue = asyncio.Queue()
-MAX_CONCURRENT_ANALYSES = int(os.getenv("MAX_CONCURRENT_ANALYSIS_WORKERS", "2"))
+ANALYSIS_QUEUE: asyncio.Queue = asyncio.Queue(maxsize=8)
+MAX_CONCURRENT_ANALYSES = max(1, min(8, int(os.getenv("MAX_CONCURRENT_ANALYSIS_WORKERS", "2"))))
 _worker_tasks = []
 
 async def _analysis_worker():
@@ -112,40 +115,64 @@ async def _analysis_worker():
             try:
                 await run_real_pipeline(session_id, video_path)
             except Exception as e:
-                print(f"Error in analysis worker for session {session_id}: {e}")
+                logger.error("Analysis failed (%s)", type(e).__name__)
             finally:
                 ANALYSIS_QUEUE.task_done()
         except asyncio.CancelledError:
             break
         except Exception as e:
-            print(f"Unexpected worker queue error: {e}")
+            logger.error("Unexpected worker queue error (%s)", type(e).__name__)
 
-@app.on_event("startup")
 async def start_analysis_workers():
     for _ in range(MAX_CONCURRENT_ANALYSES):
         t = asyncio.create_task(_analysis_worker())
         _worker_tasks.append(t)
 
-@app.on_event("shutdown")
 async def stop_analysis_workers():
     for t in _worker_tasks:
         t.cancel()
     if _worker_tasks:
         await asyncio.gather(*_worker_tasks, return_exceptions=True)
+        _worker_tasks.clear()
+    while not ANALYSIS_QUEUE.empty():
+        sid, path = ANALYSIS_QUEUE.get_nowait()
+        Path(path).unlink(missing_ok=True)
+        _save_session_checkpoint(sid, {"status": "failed", "error": "Analysis interrupted. Retry upload."})
+        ANALYSIS_QUEUE.task_done()
 
 @app.websocket("/api/ws/status/{session_id}")
 async def websocket_endpoint(websocket: WebSocket, session_id: str):
-    await manager.connect(websocket, session_id)
-    if session_id in analysis_sessions:
-        s = analysis_sessions[session_id]
-        await manager.send_status(session_id, s.get("message", "Processing..."), s.get("progress", 0))
+    if not authorized(websocket, session_id):
+        await websocket.close(code=1008)
+        return
+    await websocket.accept()
+    last = None
     try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        manager.disconnect(session_id)
+        for _ in range(1800):
+            if not await asyncio.to_thread(authorized, websocket, session_id):
+                await websocket.close(code=1008)
+                return
+            state = await asyncio.to_thread(_load_session_checkpoint, session_id)
+            if not state:
+                await websocket.send_json({"status": "Error: Analysis unavailable", "progress": 0})
+                return
+            status = state.get("message", "Processing...")
+            if state["status"] == "failed":
+                status = "Error: " + state["error"]
+            update = {"status": status, "progress": state.get("progress", 0)}
+            if update != last:
+                await websocket.send_json(update)
+                last = update
+            if state["status"] in {"completed", "partial", "failed"}:
+                return
+            await asyncio.sleep(1)
+        await websocket.send_json({"status": "Error: Status timed out", "progress": 0})
+    except (WebSocketDisconnect, OSError):
+        return
+
 
 async def run_real_pipeline(session_id: str, video_path: str):
+    audio_path = os.path.join(AUDIO_DIR, f"session_{session_id}_extracted.wav")
     try:
         analysis_sessions[session_id] = {
             "session_id": session_id,
@@ -156,50 +183,51 @@ async def run_real_pipeline(session_id: str, video_path: str):
         _save_session_checkpoint(session_id, analysis_sessions[session_id])
 
         # Step 1: Demux
-        await manager.send_status(session_id, "Extracting audio track...", 10)
         analysis_sessions[session_id]["progress"] = 10
         analysis_sessions[session_id]["message"] = "Extracting audio track..."
-        audio_path = os.path.join(AUDIO_DIR, f"session_{session_id}_extracted.wav")
+        _save_session_checkpoint(session_id, analysis_sessions[session_id])
         success, err = await asyncio.to_thread(demux_video_to_audio, video_path, audio_path)
         
         if not success:
             raise RuntimeError(f"Audio demux failed: {err}")
 
         # Step 2: Transcribe
-        await manager.send_status(session_id, "Transcribing speech...", 30)
         analysis_sessions[session_id]["progress"] = 30
         analysis_sessions[session_id]["message"] = "Transcribing speech..."
+        _save_session_checkpoint(session_id, analysis_sessions[session_id])
         try:
             model = await asyncio.to_thread(load_whisper_model)
             transcript = await asyncio.to_thread(transcribe_audio, model, audio_path)
         except Exception as e:
-            print(f"Whisper transcription failed or unavailable: {e}")
-            transcript = ""
+            raise RuntimeError("Transcription unavailable") from e
+
+        if not transcript or not str(transcript.get("text", "") if isinstance(transcript, dict) else transcript).strip():
+            raise ValueError("No speech detected")
 
         # Step 3: Speech Features
-        await manager.send_status(session_id, "Analyzing vocal delivery...", 50)
         analysis_sessions[session_id]["progress"] = 50
         analysis_sessions[session_id]["message"] = "Analyzing vocal delivery..."
+        _save_session_checkpoint(session_id, analysis_sessions[session_id])
         try:
             speech_feats = await asyncio.to_thread(extract_speech_features, audio_path, transcript)
         except Exception as e:
-            print(f"Speech feature extraction failed: {e}")
+            logger.warning("Speech feature extraction failed (%s)", type(e).__name__)
             speech_feats = None
         
         # Step 4: Visual Tracking
-        await manager.send_status(session_id, "Analyzing visual posture & engagement...", 70)
         analysis_sessions[session_id]["progress"] = 70
         analysis_sessions[session_id]["message"] = "Analyzing visual posture & engagement..."
+        _save_session_checkpoint(session_id, analysis_sessions[session_id])
         try:
             visual_feats = await asyncio.to_thread(extract_visual_features, video_path)
         except Exception as e:
-            print(f"Visual feature extraction failed: {e}")
+            logger.warning("Visual feature extraction failed (%s)", type(e).__name__)
             visual_feats = None
 
         # Step 5 & 6: Story & Evaluation
-        await manager.send_status(session_id, "Computing performance scores...", 90)
         analysis_sessions[session_id]["progress"] = 90
         analysis_sessions[session_id]["message"] = "Computing performance scores..."
+        _save_session_checkpoint(session_id, analysis_sessions[session_id])
         
         curr_trans = (transcript.get("text", "") if isinstance(transcript, dict) else str(transcript or "")).strip()
         story_data = None
@@ -207,7 +235,7 @@ async def run_real_pipeline(session_id: str, video_path: str):
             try:
                 story_data = await asyncio.to_thread(extract_story_facts, transcript=curr_trans, person_name="Candidate")
             except Exception as e:
-                print(f"Story fact extraction error: {e}")
+                logger.warning("Story fact extraction failed (%s)", type(e).__name__)
                 story_data = None
         
         eval_data = await asyncio.to_thread(
@@ -289,11 +317,12 @@ async def run_real_pipeline(session_id: str, video_path: str):
         if not growth_targets:
             growth_targets.append("Maintain clear articulation, natural pacing, and steady framing across extended speaking sessions.")
 
+        partial = "insufficient" in modality_status.values()
         completed_payload = {
             "session_id": session_id,
-            "status": "completed",
+            "status": "partial" if partial else "completed",
             "progress": 100,
-            "message": "Analysis Complete",
+            "message": "Partial analysis" if partial else "Analysis Complete",
             "overall_score": overall_score,
             "assessment_text": assessment_text,
             "strengths": strengths,
@@ -306,9 +335,9 @@ async def run_real_pipeline(session_id: str, video_path: str):
 
         analysis_sessions[session_id] = completed_payload
         _save_session_checkpoint(session_id, completed_payload)
-        await manager.send_status(session_id, "Analysis Complete", 100)
     except Exception as e:
-        err_msg = str(e)
+        logger.warning("Analysis unsuccessful (%s)", type(e).__name__)
+        err_msg = "Could not evaluate this recording. Check for audible speech and retry."
         failed_payload = {
             "session_id": session_id,
             "status": "failed",
@@ -317,85 +346,96 @@ async def run_real_pipeline(session_id: str, video_path: str):
         }
         analysis_sessions[session_id] = failed_payload
         _save_session_checkpoint(session_id, failed_payload)
-        await manager.send_status(session_id, f"Error: {err_msg}", 0)
+
+    except asyncio.CancelledError:
+        _save_session_checkpoint(session_id, {"status": "failed", "error": "Analysis interrupted. Retry upload."})
+        raise
+    finally:
+        analysis_sessions.pop(session_id, None)
+        for path in (audio_path, video_path):
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Unable to remove temporary recording")
+
 
 @app.post("/api/analyze")
-async def analyze_video(
-    background_tasks: BackgroundTasks,
-    file: UploadFile = File(...)
-):
+async def analyze_video(request: Request, response: Response, file: UploadFile = File(...)):
+    if ANALYSIS_QUEUE.full():
+        raise HTTPException(503, "Queue full. Please retry later.")
     session_id = str(uuid.uuid4())
-    os.makedirs(VIDEO_DIR, exist_ok=True)
-    os.makedirs(AUDIO_DIR, exist_ok=True)
-    
-    # Extract the correct extension (e.g. .webm from live camera, .mp4 from upload)
-    ext = os.path.splitext(file.filename)[1] if file.filename else ".mp4"
-    if not ext:
-        ext = ".mp4"
-        
-    video_path = os.path.join(VIDEO_DIR, f"upload_{session_id}{ext}")
-    with open(video_path, "wb") as buffer:
-        shutil.copyfileobj(file.file, buffer)
-        
-    queue_pos = ANALYSIS_QUEUE.qsize() + 1
-    analysis_sessions[session_id] = {
-        "session_id": session_id,
-        "status": "queued",
-        "progress": 0,
-        "message": f"Upload received. Queued for analysis (queue position: {queue_pos})...",
-    }
-    _save_session_checkpoint(session_id, analysis_sessions[session_id])
+    video_path, kind = await stage_media(file)
+    try:
+        if kind != "video":
+            raise HTTPException(415, "Upload video with an audio track")
+        if ANALYSIS_QUEUE.full():
+            raise HTTPException(503, "Queue full. Please retry later.")
+        queue_pos = ANALYSIS_QUEUE.qsize() + 1
+        grant(response, session_id, request)
+        _save_session_checkpoint(session_id, {
+            "session_id": session_id, "status": "queued", "progress": 0,
+            "message": f"Queued for analysis (position {queue_pos})",
+        })
+        ANALYSIS_QUEUE.put_nowait((session_id, video_path))
+    except BaseException:
+        Path(video_path).unlink(missing_ok=True)
+        raise
+    return {"message": "Analysis queued.", "session_id": session_id, "queue_position": queue_pos}
 
-    # Ensure worker task is running (fallback for direct test harnesses)
-    if not _worker_tasks or all(t.done() for t in _worker_tasks):
-        t = asyncio.create_task(_analysis_worker())
-        _worker_tasks.append(t)
-
-    # Queue the heavy pipeline into the bounded concurrency queue
-    await ANALYSIS_QUEUE.put((session_id, video_path))
-    
-    return {
-        "message": "Analysis queued asynchronously.",
-        "session_id": session_id,
-        "queue_position": queue_pos
-    }
 
 @app.get("/api/analysis/{session_id}")
-async def get_analysis_result(session_id: str):
-    if session_id not in analysis_sessions:
-        loaded = _load_session_checkpoint(session_id)
-        if loaded:
-            analysis_sessions[session_id] = loaded
-        else:
-            raise HTTPException(status_code=404, detail=f"Analysis session {session_id} not found.")
-    return analysis_sessions[session_id]
+def get_analysis_result(session_id: str, request: Request):
+    require_access(request, session_id)
+    data = _load_session_checkpoint(session_id) or analysis_sessions.get(session_id)
+    if not data:
+        raise HTTPException(404, "Analysis session not found")
+    return data
 
 
-class SavePreviewPayload(BaseModel):
-    name: str
-    image_base64: str
+def purge_session(sid):
+    # Only server-issued IDs can have a grant. Leave pre-migration files alone.
+    if sid.startswith("sess_"):
+        session_service.delete_session(sid)
+    elif re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}", sid):
+        (STORE / f"analysis_{sid}.json").unlink(missing_ok=True)
+    revoke(sid)
 
-@app.post("/api/candidate/save-preview")
-async def save_candidate_preview(payload: SavePreviewPayload):
-    import base64
-    preview_dir = os.path.join(ROOT_DIR, "scratch", "previews")
-    os.makedirs(preview_dir, exist_ok=True)
-    brain_dir = r"C:\Users\SONTHOSH\.gemini\antigravity\brain\55fdf5f2-bddd-45be-81f6-667959337821"
-    
-    data = payload.image_base64
-    if "," in data:
-        data = data.split(",", 1)[1]
-    raw_bytes = base64.b64decode(data)
-    
-    file_path = os.path.join(preview_dir, f"{payload.name}.png")
-    with open(file_path, "wb") as f:
-        f.write(raw_bytes)
-        
-    brain_file_path = os.path.join(brain_dir, f"{payload.name}.png")
-    try:
-        with open(brain_file_path, "wb") as f:
-            f.write(raw_bytes)
-    except Exception as e:
-        print("Error saving to brain dir:", e)
-        
-    return {"status": "ok", "path": file_path, "brain_path": brain_file_path}
+
+async def retention_loop():
+    while True:
+        try:
+            for sid in await asyncio.to_thread(expired_sessions):
+                try:
+                    if sid not in analysis_sessions:
+                        await asyncio.to_thread(purge_session, sid)
+                except Exception as exc:
+                    logger.error("Session removal failed (%s)", type(exc).__name__)
+        except Exception as exc:
+            logger.error("Session expiry failed (%s)", type(exc).__name__)
+        await asyncio.sleep(3600)
+
+
+@app.delete("/api/sessions/{session_id}", status_code=204)
+def delete_session(session_id: str, request: Request, response: Response):
+    require_access(request, session_id)
+    if not session_id.startswith("sess_"):
+        data = _load_session_checkpoint(session_id)
+        if data and data.get("status") in {"queued", "processing"}:
+            raise HTTPException(409, "Wait for processing to finish")
+    purge_session(session_id)
+    response.delete_cookie("zaira_" + session_id)
+
+
+@app.get("/api/sessions/{session_id}/export")
+def export_session(session_id: str, request: Request):
+    require_access(request, session_id)
+    if not session_id.startswith("sess_"):
+        return get_analysis_result(session_id, request)
+    state = session_service.get_session(session_id)
+    if not state:
+        raise HTTPException(404, "Session not found")
+    return {
+        "interview": state,
+        "questions": [session_service.qb.get_question_by_id(qid) for qid in state.question_history],
+        "answers": [session_service.get_answer_record(aid) for aid in state.answer_history],
+    }

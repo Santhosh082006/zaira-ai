@@ -225,7 +225,7 @@ def compare_stories(
             data["comparison_mode"] = "semantic_llm"
             return _post_process_comparisons(data)
     except Exception as e:
-        print(f"LLM comparison unavailable or failed ({e}), using evidence-based heuristic story comparator.")
+        print(f"Story comparison unavailable ({type(e).__name__}). Using heuristic comparison.")
 
     data = _deterministic_story_comparison(story_a, story_b)
     data["semantic_comparison_available"] = False

@@ -10,7 +10,7 @@ import { useInterviewSession } from "../hooks/useInterviewSession";
 import { InterviewPreflight } from "./interview/InterviewPreflight";
 import { useAvatarVoice } from "../hooks/useAvatarVoice";
 import { useLiveAvatar } from "../hooks/useLiveAvatar";
-import { IllustratedInterviewerAvatar, InterviewerMood } from "./interview/IllustratedInterviewerAvatar";
+import { Zaira3DAvatar } from "./Zaira3DAvatar";
 
 const RESUME_INTERVIEW_HANDOFF_KEY = "zaira.resumeInterviewContext";
 
@@ -42,17 +42,15 @@ export default function InterviewDashboard() {
     prepareSession,
     startPreparedSession,
     submitAudioAnswer,
-    retryAnalysis,
     retryQuestion,
     proceedToNext,
     sendLiveTranscript,
     resetSession,
-    retryCurrentQuestion,
   } = useInterviewSession();
 
   const [questionPhase, setQuestionPhase] = React.useState<"SPEAKING" | "READY_TO_ANSWER">("SPEAKING");
   const [showPreflight, setShowPreflight] = React.useState(false);
-  const [resumeAutoInitialize, setResumeAutoInitialize] = React.useState<string | null>(null);
+  const resumeAutoInitialize = React.useRef<string | null>(null);
   const [interviewMediaStream, setInterviewMediaStream] = React.useState<MediaStream | null>(null);
   const interviewMediaStreamRef = React.useRef<MediaStream | null>(null);
 
@@ -64,7 +62,7 @@ export default function InterviewDashboard() {
       const parsed: unknown = JSON.parse(handoff);
       if (parsed && typeof parsed === "object" && "resumeText" in parsed && typeof parsed.resumeText === "string" && parsed.resumeText.trim()) {
         setResumeText(parsed.resumeText);
-          setResumeAutoInitialize(parsed.resumeText);
+        resumeAutoInitialize.current = parsed.resumeText;
       }
     } catch {
       window.sessionStorage.removeItem(RESUME_INTERVIEW_HANDOFF_KEY);
@@ -80,7 +78,6 @@ export default function InterviewDashboard() {
     if (appState === "COMPLETED" && interviewMediaStreamRef.current) {
       interviewMediaStreamRef.current.getTracks().forEach((track) => track.stop());
       interviewMediaStreamRef.current = null;
-      setInterviewMediaStream(null);
     }
   }, [appState]);
 
@@ -106,15 +103,6 @@ export default function InterviewDashboard() {
     (liveAvatar.isConfigured && liveAvatar.hasActiveStream && liveAvatar.state === "SPEAKING") ||
     avatarVoice.isSpeaking
   );
-  const interviewerMood: InterviewerMood =
-    isAvatarSpeaking
-      ? "speaking"
-      : appState === "PROCESSING"
-      ? "thinking"
-      : appState === "READY" && questionPhase === "READY_TO_ANSWER"
-      ? "listening"
-      : "idle";
-
   const lastSpokenQuestionIdRef = React.useRef<string | null>(null);
   const isFirstQuestionRef = React.useRef<boolean>(true);
   const hasSpokenCompletionRef = React.useRef<boolean>(false);
@@ -171,21 +159,17 @@ export default function InterviewDashboard() {
     setQuestionPhase("READY_TO_ANSWER");
   }, [liveAvatar, avatarVoice]);
 
-  const handleContinueToInterview = () => {
-    setQuestionPhase("SPEAKING");
-    startPreparedSession();
-  };
 
   const handleInitialize = React.useCallback(async () => {
     if (await prepareSession()) setShowPreflight(true);
   }, [prepareSession]);
 
   React.useEffect(() => {
-    if (resumeAutoInitialize && resumeText === resumeAutoInitialize) {
-      setResumeAutoInitialize(null);
+    if (resumeAutoInitialize.current && resumeText === resumeAutoInitialize.current) {
+      resumeAutoInitialize.current = null;
       void handleInitialize();
     }
-  }, [resumeAutoInitialize, resumeText, handleInitialize]);
+  }, [resumeText, handleInitialize]);
 
   const handleReset = () => {
     lastSpokenQuestionIdRef.current = null;
@@ -195,6 +179,9 @@ export default function InterviewDashboard() {
       liveAvatar.disconnect();
     }
     avatarVoice.stopSpeaking();
+    interviewMediaStreamRef.current?.getTracks().forEach(track => track.stop());
+    interviewMediaStreamRef.current = null;
+    setInterviewMediaStream(null);
     resetSession();
   };
 
@@ -329,12 +316,19 @@ export default function InterviewDashboard() {
                   </button>
                 </div>
 
-                <div className="mx-auto w-full max-w-sm">
-                  <IllustratedInterviewerAvatar
-                    state={interviewerMood}
+                <div className="mx-auto aspect-square w-full max-w-sm overflow-hidden rounded-3xl border border-white/10 bg-[#071a1b] shadow-[0_0_48px_rgba(20,184,166,0.12)]">
+                  <Zaira3DAvatar
+                    isSpeaking={avatarVoice.isSpeaking}
+                    isPaused={avatarVoice.isPaused}
+                    isListening={false}
+                    isThinking={appState === "PROCESSING"}
+                    analyserNode={avatarVoice.analyserNode}
                     audioElement={avatarVoice.audioElement}
                     wordTimings={avatarVoice.wordTimings}
+                    spokenText={avatarVoice.spokenText}
                     speechGeneration={avatarVoice.speechGeneration}
+                    activeWord={avatarVoice.activeWord}
+                    mode="hero"
                   />
                 </div>
 
@@ -407,13 +401,21 @@ export default function InterviewDashboard() {
 
                   {/* Right Column (4 cols): Attentive Examiner */}
                   <div className="lg:col-span-4 space-y-4">
-                    <IllustratedInterviewerAvatar
-                      state={interviewerMood}
-                      audioElement={avatarVoice.audioElement}
-                      wordTimings={avatarVoice.wordTimings}
-                      speechGeneration={avatarVoice.speechGeneration}
-                      compact
-                    />
+                    <div className="aspect-square w-full overflow-hidden rounded-2xl border border-white/10 bg-[#071a1b] shadow-lg">
+                      <Zaira3DAvatar
+                        isSpeaking={avatarVoice.isSpeaking}
+                        isPaused={avatarVoice.isPaused}
+                        isListening={appState === "READY" && questionPhase === "READY_TO_ANSWER"}
+                        isThinking={appState === "PROCESSING"}
+                        analyserNode={avatarVoice.analyserNode}
+                        audioElement={avatarVoice.audioElement}
+                        wordTimings={avatarVoice.wordTimings}
+                        spokenText={avatarVoice.spokenText}
+                        speechGeneration={avatarVoice.speechGeneration}
+                        activeWord={avatarVoice.activeWord}
+                        mode="compact"
+                      />
+                    </div>
                     {/* Examiner Protocol Card */}
                     <div className="p-4 rounded-2xl bg-white/[0.02] border border-white/[0.08] space-y-2 text-xs">
                       <div className="font-semibold text-white flex items-center gap-2">

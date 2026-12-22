@@ -1,5 +1,7 @@
 # Low-Level Design (LLD)
 
+> Historical design. See the [engineering report](audit/REPORT.md) for the implemented endpoints, session model and verification results.
+
 ## Project Title
 **Zaira AI — Adaptive AI Interviewer**
 

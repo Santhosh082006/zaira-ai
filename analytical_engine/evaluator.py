@@ -209,15 +209,15 @@ def compute_deterministic_scores(
         conf_score = int(round(sum(valid_behavioral_scores) / len(valid_behavioral_scores)))
         wpm_val = speech_feats.get("speaking_rate_wpm") if speech_feats else None
         pauses_val = speech_feats.get("pause_count") if speech_feats else None
-        wpm_str = f"a speaking pace of {wpm_val:.0f} WPM" if wpm_val is not None else "a steady speaking pace"
-        pause_str = "no long pauses detected" if pauses_val == 0 else (f"{pauses_val} pauses detected" if pauses_val is not None else "available acoustic tracking")
+        wpm_str = f"a speaking pace of {wpm_val:.0f} WPM" if wpm_val is not None else "no measured speaking rate"
+        pause_str = "no long pauses detected" if pauses_val == 0 else (f"{pauses_val} pauses detected" if pauses_val is not None else "no measured pause count")
         
         confidence_indicators = {
             "score": conf_score,
             "metric_name": "Delivery Composure",
-            "assessment": f"Your presentation delivery was steady and continuous, with {wpm_str} and {pause_str}. While confidence as an internal state cannot be determined from these signals alone, your observable delivery showed calm composure and good control.",
+            "assessment": f"Recorded delivery included {wpm_str} and {pause_str}. The score summarizes observable delivery only. Personal confidence as an internal state cannot be determined from these signals.",
             "evidence_observation": f"Supporting data: Delivery composure score {conf_score}/100 across {len(valid_behavioral_scores)} observable channels (evaluates observable presentation delivery composure, not internal emotional state).",
-            "what_went_well": "Speaking pace and camera framing remained steady throughout the delivery.",
+            "what_went_well": "Delivery measurements were available for review.",
             "what_needs_improvement": "Anchor your central statements with deliberate pacing and purposeful pauses to give them extra emphasis.",
             "practical_recommendation": "Pause for one second right before delivering a key takeaway to give your message natural authority."
         }
@@ -259,7 +259,7 @@ def compute_deterministic_scores(
                 f"Supporting data: {len(events)} events | {len(claims)} claims | {len(locations)} locations extracted from transcript "
                 "(reflects narrative detail and entity density; does not verify factual correctness or veracity)."
             ),
-            "what_went_well": "The narrative contains descriptive details and multiple event references that provide context.",
+            "what_went_well": f"The account includes {len(events)} event reference(s) as concrete examples that improve specificity.",
             "what_needs_improvement": "Connect events with clear temporal sequence markers to clarify the chronological progression.",
             "practical_recommendation": "Use transition words like 'first', 'subsequently', and 'finally' to connect your detailed points into a clear progression."
         }

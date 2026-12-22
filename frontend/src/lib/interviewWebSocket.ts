@@ -173,9 +173,8 @@ export class InterviewWebSocketClient {
       let parsed: WebSocketServerEvent;
       try {
         parsed = JSON.parse(event.data);
-      } catch (err) {
+      } catch {
         this.onError("Malformed server message: Invalid JSON");
-        console.error("Failed to parse WS JSON", err, event.data);
         return;
       }
 
@@ -191,9 +190,8 @@ export class InterviewWebSocketClient {
         }
 
         this.onMessage(parsed);
-      } catch (err) {
-        console.error("Error in onMessage handler", err);
-        this.onError(err instanceof Error ? err.message : "Error processing server message");
+      } catch {
+        this.onError("Error processing server message");
       }
     };
 
@@ -201,9 +199,13 @@ export class InterviewWebSocketClient {
       this.onError("WebSocket connection error");
     };
 
-    this.ws.onclose = () => {
+    this.ws.onclose = (event) => {
       this.stopHeartbeat();
       this.onClose();
+      if (event.code === 1008) {
+        if (!this.intentionalClose) this.onError("Session access expired. Start a new interview.");
+        return;
+      }
 
       // Attempt automatic reconnection if not intentionally disconnected
       if (!this.intentionalClose && this.reconnectAttempts < this.maxReconnectAttempts) {
@@ -254,7 +256,7 @@ export class InterviewWebSocketClient {
     this.send({ type: "get_state" });
   }
 
-  private send(event: Record<string, any>) {
+  private send(event: Record<string, unknown>) {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(event));
     } else {

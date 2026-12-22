@@ -8,7 +8,7 @@ class QuestionBank:
     Loads and manages interview questions.
     Provides filtering based on interview type, level, domain, and missing competencies.
     """
-    _runtime_questions: Dict[str, Question] = {}
+
 
     def __init__(self, filepath: Optional[str] = None):
         if filepath is None:
@@ -16,6 +16,7 @@ class QuestionBank:
             base_dir = os.path.dirname(os.path.abspath(__file__))
             filepath = os.path.join(base_dir, "questions.json")
         
+        self._runtime_questions: Dict[str, Question] = {}
         self.filepath = filepath
         self.questions: List[Question] = []
         self.load_questions()
@@ -27,20 +28,21 @@ class QuestionBank:
         with open(self.filepath, "r", encoding="utf-8") as f:
             data = json.load(f)
             self.questions = [Question(**q) for q in data]
-            for q in self.questions:
-                QuestionBank._runtime_questions[q.id] = q
 
     def add_question(self, question: Question):
-        self.questions.append(question)
-        QuestionBank._runtime_questions[question.id] = question
+        # Personalized questions must never enter the shared selection pool.
+        self._runtime_questions[question.id] = question
 
     def get_question_by_id(self, question_id: str) -> Optional[Question]:
         for q in self.questions:
             if q.id == question_id:
                 return q
-        if question_id in QuestionBank._runtime_questions:
-            return QuestionBank._runtime_questions[question_id]
+        if question_id in self._runtime_questions:
+            return self._runtime_questions[question_id]
         return None
+
+    def forget_question(self, question_id: str):
+        self._runtime_questions.pop(question_id, None)
 
     def filter_questions(
         self,

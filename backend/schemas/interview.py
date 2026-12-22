@@ -4,11 +4,11 @@ from typing import List, Optional, Dict, Any
 class StartInterviewRequest(BaseModel):
     interview_type: str
     interview_level: str
-    assessment_goals: List[str]
+    assessment_goals: List[str] = Field(min_length=1, max_length=32)
     technical_domain: Optional[str] = None
     custom_goal: Optional[str] = None
-    resume_text: Optional[str] = None
-    job_description: Optional[str] = None
+    resume_text: Optional[str] = Field(None, max_length=60000)
+    job_description: Optional[str] = Field(None, max_length=24000)
 
 class QuestionModel(BaseModel):
     id: str
@@ -33,8 +33,8 @@ class StartInterviewResponse(BaseModel):
 class AnswerSubmissionRequest(BaseModel):
     session_id: str
     question_id: str
-    transcript: str
-    duration: float = 0.0
+    transcript: str = Field(min_length=1, max_length=32000)
+    duration: float = Field(0, ge=0, le=3600)
     media_reference: str = ""
     # Raw metrics processed elsewhere, but accepted here for pure integration
     content_analysis: Dict[str, Any] = Field(default_factory=dict)
@@ -137,9 +137,9 @@ class AvatarTokenResponse(BaseModel):
     message: Optional[str] = None
 
 class TTSRequest(BaseModel):
-    text: str
+    text: str = Field(min_length=1, max_length=4000)
     voice: Optional[str] = "en-US-AvaNeural"
-    rate: Optional[str] = "-3%"
+    rate: Optional[str] = "-12%"
     pitch: Optional[str] = "+0Hz"
     conversational_flow: Optional[bool] = True
     audio_format: Optional[str] = "mp3"

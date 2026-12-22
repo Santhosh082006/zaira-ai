@@ -11,9 +11,6 @@ import {
   Lightbulb,
   CheckCircle2,
   Sparkles,
-  Activity,
-  Brain,
-  ShieldCheck,
 } from "lucide-react";
 import {
   useAudioRecorder,
@@ -345,30 +342,6 @@ export function AudioRecorder({
             </div>
           </div>
 
-          {/* Real-time Streaming Reasoning Console */}
-          <div className="p-3 rounded-lg bg-black/60 border border-emerald-500/20 font-mono text-xs max-h-32 overflow-y-auto leading-relaxed shadow-inner">
-            <div className="flex items-center gap-2 text-[10px] text-emerald-400/70 pb-1.5 mb-1.5 border-b border-emerald-500/15">
-              <Brain className="w-3 h-3 text-emerald-400" />
-              <span>EVALUATOR REASONING TRACE</span>
-            </div>
-            {evalStreaming?.thoughtTrace ? (
-              <div className="text-zinc-200 whitespace-pre-wrap break-words text-[11px]">
-                {evalStreaming.thoughtTrace}
-                <span className="inline-block w-1.5 h-3.5 bg-emerald-400 animate-pulse ml-1 align-middle" />
-              </div>
-            ) : (
-              <div className="flex items-center gap-2 text-zinc-500 italic text-[11px]">
-                <Loader2 className="w-3 h-3 animate-spin text-emerald-400/60" />
-                <span>
-                  {evalStreaming?.stage === "transcribing"
-                    ? "Transcribing audio frames and computing acoustic pitch cadence..."
-                    : evalStreaming?.stage === "telemetry"
-                    ? "Measuring gaze presence, speech rate (WPM), and pause control..."
-                    : "Synthesizing rubric criteria and generating constructive feedback..."}
-                </span>
-              </div>
-            )}
-          </div>
         </div>
       )}
     </div>

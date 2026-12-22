@@ -32,7 +32,6 @@ export interface EvalStreamingState {
   stage: string;
   message: string;
   progress: number;
-  thoughtTrace: string;
 }
 
 export function useInterviewSession() {
@@ -51,7 +50,6 @@ export function useInterviewSession() {
     stage: "idle",
     message: "",
     progress: 0,
-    thoughtTrace: "",
   });
 
   // Configuration State
@@ -136,20 +134,6 @@ export function useInterviewSession() {
         }));
         break;
       }
-      case "eval_stream_chunk": {
-        const chunk = event.chunk ?? event.payload?.chunk ?? "";
-        const progress = event.progress ?? event.payload?.progress ?? 75;
-        const stage = event.stage ?? event.payload?.stage ?? "reasoning";
-        setAppState("PROCESSING");
-        setEvalStreaming((prev) => ({
-          ...prev,
-          isEvaluating: true,
-          stage,
-          progress,
-          thoughtTrace: prev.thoughtTrace + chunk,
-        }));
-        break;
-      }
       case "answer_result": {
         setEvalStreaming((prev) => ({
           ...prev,
@@ -191,7 +175,7 @@ export function useInterviewSession() {
         break;
       }
       default:
-        console.warn("Unknown WS event", event);
+        console.warn("Unknown interview event.");
     }
   }, []);
 
@@ -325,7 +309,6 @@ export function useInterviewSession() {
         stage: "transcribing",
         message: "Transcribing speech and extracting acoustic telemetry with Whisper...",
         progress: 15,
-        thoughtTrace: "",
       });
 
       try {
@@ -383,7 +366,6 @@ export function useInterviewSession() {
       stage: "evaluating_rubric",
       message: "Re-evaluating transcript against rubric criteria...",
       progress: 30,
-      thoughtTrace: "",
     });
 
     try {
@@ -418,8 +400,7 @@ export function useInterviewSession() {
         setCurrentQuestion(res.question);
         if (onRetrySuccess) onRetrySuccess();
         setAppState("READY");
-      } catch (err: unknown) {
-        console.error("Retry preparation failed:", err);
+      } catch {
         setErrorMsg("Failed to prepare retry. Please proceed to the next question.");
       } finally {
         setIsRetrying(false);

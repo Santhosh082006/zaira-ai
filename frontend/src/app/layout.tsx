@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import { PrivacyNotice } from "../components/PrivacyNotice";
 
 export const metadata: Metadata = {
   title: "Zaira | AI Communication & Interview Assistance",
@@ -29,7 +30,7 @@ export default function RootLayout({
 
         {/* MAIN CONTENT LAYERED DEPTH */}
         <div className="relative z-10 w-full min-h-screen">
-          {children}
+          <PrivacyNotice>{children}</PrivacyNotice>
         </div>
       </body>
     </html>

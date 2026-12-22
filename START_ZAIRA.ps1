@@ -1,93 +1,136 @@
-# Zaira AI - PowerShell Launcher
-$Host.UI.RawUI.WindowTitle = "Zaira AI Launcher"
+# Zaira AI - One-Step Unified Launcher (Backend + Frontend)
+param(
+    [switch]$NoBrowser,
+    [switch]$KeepAlive, [switch]$Stop
+)
 
-Write-Host "=======================================================" -ForegroundColor Cyan
-Write-Host "         Starting Zaira AI Local Server Suite          " -ForegroundColor Cyan
-Write-Host "=======================================================" -ForegroundColor Cyan
-Write-Host ""
+$ErrorActionPreference = "SilentlyContinue"
+$Host.UI.RawUI.WindowTitle = "Zaira AI Launcher"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 if (-not $ScriptDir) { $ScriptDir = Get-Location }
 Set-Location $ScriptDir
 
-# Auto-detect Node.js path if not in current PowerShell session PATH
+$LogDir = Join-Path $ScriptDir "logs"
+New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
+
+Write-Host "=======================================================" -ForegroundColor Cyan
+Write-Host "            Zaira AI - One-Step Server Launcher        " -ForegroundColor Cyan
+Write-Host "=======================================================" -ForegroundColor Cyan
+
+# Ensure Node.js is discoverable even when launched from Explorer
 if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    if (Test-Path "C:\Program Files\nodejs\node.exe") {
-        $env:Path = "C:\Program Files\nodejs;$env:Path"
-    } elseif (Test-Path "C:\Program Files (x86)\nodejs\node.exe") {
-        $env:Path = "C:\Program Files (x86)\nodejs;$env:Path"
+    foreach ($nodeDir in @("C:\Program Files\nodejs", "C:\Program Files (x86)\nodejs")) {
+        if (Test-Path "$nodeDir\node.exe") {
+            $env:Path = "$nodeDir;$env:Path"
+            break
+        }
     }
 }
 
-# 1. Check Python
-$pythonCmd = Get-Command python -ErrorAction SilentlyContinue
-if (-not $pythonCmd) {
-    Write-Host "[ERROR] Python is not installed or not in PATH." -ForegroundColor Red
-    Write-Host "Please install Python 3.10+ from https://python.org/" -ForegroundColor Yellow
-    Read-Host "Press Enter to exit"
+$processFile = Join-Path $LogDir "launcher.json"
+if ($Stop) {
+    foreach ($record in (Get-Content -LiteralPath $processFile -Raw | ConvertFrom-Json)) {
+        $proc = Get-Process -Id $record.Id -ErrorAction SilentlyContinue
+        if ($proc -and $proc.StartTime.ToUniversalTime().Ticks.ToString() -eq $record.Started -and
+            $proc.ProcessName -in @('node','python')) {
+            taskkill.exe /PID $proc.Id /T /F
+        }
+    }
+    exit
+}
+if (Get-NetTCPConnection -LocalPort 8000,3000 -State Listen -ErrorAction SilentlyContinue) {
+    Write-Host "Port 8000 or 3000 is occupied. Stop the existing service before starting Zaira." -ForegroundColor Yellow
     exit 1
 }
 
-# 2. Check / Create venv
-if (-not (Test-Path "$ScriptDir\venv\Scripts\pip.exe")) {
-    Write-Host "[SETUP] Virtual environment not detected or incomplete. Creating .\venv ..." -ForegroundColor Yellow
-    if (Test-Path "$ScriptDir\venv") { Remove-Item "$ScriptDir\venv" -Recurse -Force }
-    python -m venv --system-site-packages venv
-    if ($LASTEXITCODE -ne 0) {
-        Write-Host "[ERROR] Failed to create virtual environment." -ForegroundColor Red
-        Read-Host "Press Enter to exit"
+# 2. Verify Python venv (create if missing)
+$venvPython = Join-Path $ScriptDir "venv\Scripts\python.exe"
+if (-not (Test-Path $venvPython)) {
+    $sysPython = Get-Command python -ErrorAction SilentlyContinue
+    if (-not $sysPython) {
+        Write-Host "[ERROR] Python 3.10+ not found and venv missing." -ForegroundColor Red
         exit 1
     }
-    Write-Host "[SETUP] Virtual environment created. Installing backend dependencies..." -ForegroundColor Yellow
-    & "$ScriptDir\venv\Scripts\python.exe" -m pip install --upgrade pip
-    & "$ScriptDir\venv\Scripts\pip.exe" install -r "$ScriptDir\requirements.txt"
+    Write-Host "[SETUP] Creating Python venv & installing dependencies..." -ForegroundColor Yellow
+    python -m venv (Join-Path $ScriptDir "venv")
+    & $venvPython -m pip install --upgrade pip
+    & (Join-Path $ScriptDir "venv\Scripts\pip.exe") install -r (Join-Path $ScriptDir "requirements.txt")
 }
 
-# 3. Check Uvicorn
-if (-not (Test-Path "$ScriptDir\venv\Scripts\uvicorn.exe")) {
-    Write-Host "[SETUP] Installing uvicorn into venv..." -ForegroundColor Yellow
-    & "$ScriptDir\venv\Scripts\pip.exe" install uvicorn
+# 3. Verify Node & frontend node_modules
+$nodeExe = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $nodeExe) {
+    Write-Host "[ERROR] Node.js not found. Please install Node.js 22 or newer." -ForegroundColor Red
+    exit 1
+}
+$frontendDir = Join-Path $ScriptDir "frontend"
+if (-not (Test-Path (Join-Path $frontendDir "node_modules"))) {
+    Write-Host "[SETUP] Installing frontend dependencies..." -ForegroundColor Yellow
+    Push-Location $frontendDir
+    npm ci
+    Pop-Location
 }
 
-# 4. Check Node.js
-$nodeCmd = Get-Command node -ErrorAction SilentlyContinue
-$hasNode = $false
-if ($nodeCmd) {
-    $hasNode = $true
-    if (-not (Test-Path "$ScriptDir\frontend\node_modules")) {
-        Write-Host "[SETUP] Installing frontend npm packages (this only happens once)..." -ForegroundColor Yellow
-        Push-Location "$ScriptDir\frontend"
-        npm install
-        Pop-Location
+# 4. Launch Backend & Frontend as detached processes outside IDE child trees
+$beOutLog = Join-Path $LogDir "backend.out.log"
+$beErrLog = Join-Path $LogDir "backend.err.log"
+$feOutLog = Join-Path $LogDir "frontend.out.log"
+$feErrLog = Join-Path $LogDir "frontend.err.log"
+
+Write-Host "[1/2] Starting FastAPI Backend on http://127.0.0.1:8000 ..." -ForegroundColor Green
+$beProc = Start-Process -FilePath $venvPython `
+    -ArgumentList ('"{0}"' -f (Join-Path $ScriptDir "run_backend.py")) `
+    -WorkingDirectory $ScriptDir `
+    -WindowStyle Hidden `
+    -RedirectStandardOutput $beOutLog `
+    -RedirectStandardError $beErrLog `
+    -PassThru
+
+Write-Host "[2/2] Starting Next.js Frontend on http://127.0.0.1:3000 ..." -ForegroundColor Green
+$nextBin = Join-Path $frontendDir "node_modules\next\dist\bin\next"
+$feProc = Start-Process -FilePath $nodeExe `
+    -ArgumentList ('"{0}"' -f $nextBin), "dev", "--webpack", "-H", "127.0.0.1", "-p", "3000" `
+    -WorkingDirectory $frontendDir `
+    -WindowStyle Hidden `
+    -RedirectStandardOutput $feOutLog `
+    -RedirectStandardError $feErrLog `
+    -PassThru
+
+@($beProc, $feProc) | ForEach-Object {
+    [pscustomobject]@{ Id = $_.Id; Started = $_.StartTime.ToUniversalTime().Ticks.ToString() }
+} | ConvertTo-Json | Set-Content -LiteralPath $processFile
+
+# 5. Wait until BOTH endpoints actually return HTTP 200 before completing
+Write-Host "Waiting for servers to pass health checks..." -ForegroundColor DarkGray
+$beReady = $false
+$feReady = $false
+for ($i = 0; $i -lt 45; $i++) {
+    if (-not $beReady) {
+        try {
+            $r = Invoke-WebRequest -Uri "http://127.0.0.1:8000/docs" -UseBasicParsing -TimeoutSec 3
+            if ($r.StatusCode -eq 200) { $beReady = $true }
+        } catch {}
     }
-    if (Test-Path "$ScriptDir\frontend\.next\dev\lock") {
-        Remove-Item "$ScriptDir\frontend\.next\dev\lock" -Force -ErrorAction SilentlyContinue
+    if (-not $feReady) {
+        try {
+            $r = Invoke-WebRequest -Uri "http://127.0.0.1:3000/" -UseBasicParsing -TimeoutSec 15
+            if ($r.StatusCode -eq 200) { $feReady = $true }
+        } catch {}
+    }
+    if ($beReady -and $feReady) { break }
+    Start-Sleep -Seconds 2
+}
+
+if ($beReady -and $feReady) {
+    Write-Host "[OK] Zaira Backend  -> http://127.0.0.1:8000/docs (HTTP 200)" -ForegroundColor Green
+    Write-Host "[OK] Zaira Frontend -> http://127.0.0.1:3000 (HTTP 200)" -ForegroundColor Green
+    if (-not $NoBrowser) {
+        Start-Process "http://127.0.0.1:3000"
+    }
+    if ($KeepAlive) {
+        Wait-Process -Id $beProc.Id, $feProc.Id -ErrorAction SilentlyContinue
     }
 } else {
-    Write-Host "[INFO] Node.js is not found in PATH." -ForegroundColor Yellow
-    Write-Host "To run the Next.js frontend, install Node.js 18+ from https://nodejs.org/" -ForegroundColor DarkGray
-    Write-Host "FastAPI Backend is starting on http://127.0.0.1:8000" -ForegroundColor Green
+    Write-Host "[WARN] Startup timed out (BE=$beReady, FE=$feReady). Check logs\backend.err.log and logs\frontend.err.log." -ForegroundColor Yellow
 }
-
-# 5. Launch Backend
-Write-Host ""
-Write-Host "[1/2] Launching FastAPI Backend on Port 8000..." -ForegroundColor Green
-Start-Process cmd.exe -ArgumentList "/k", "title Zaira Backend && cd /d `"$ScriptDir`" && `"$ScriptDir\venv\Scripts\uvicorn.exe`" backend.api:app --host 0.0.0.0 --port 8000"
-
-# 6. Launch Frontend if Node available
-if ($hasNode) {
-    Write-Host "[2/2] Launching Next.js Frontend on Port 3000..." -ForegroundColor Green
-    Start-Process cmd.exe -ArgumentList "/k", "title Zaira Frontend && cd /d `"$ScriptDir\frontend`" && npm run dev -- -H 127.0.0.1 -p 3000"
-    Write-Host "Waiting 5 seconds for servers to initialize..." -ForegroundColor DarkGray
-    Start-Sleep -Seconds 5
-    Start-Process "http://localhost:3000"
-} else {
-    Write-Host "Waiting 3 seconds for backend to initialize..." -ForegroundColor DarkGray
-    Start-Sleep -Seconds 3
-    Start-Process "http://localhost:8000/docs"
-}
-
-Write-Host ""
-Write-Host "=======================================================" -ForegroundColor Cyan
-Write-Host " Zaira is starting! Keep the server windows open.      " -ForegroundColor Cyan
-Write-Host "=======================================================" -ForegroundColor Cyan

@@ -6,10 +6,13 @@ TruthLens AI — Core constants, identifiers, and configuration defaults.
 
 from __future__ import annotations
 import os
+from pathlib import Path
 
 # Storage paths
-AUDIO_DIR = "audio"
-VIDEO_DIR = "video"
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+DATA_DIR = Path(os.getenv("ZAIRA_DATA_DIR", PROJECT_ROOT / ".sessions")).resolve()
+AUDIO_DIR = str(DATA_DIR / "audio")
+VIDEO_DIR = str(DATA_DIR / "video")
 ASSETS_DIR = "assets"
 
 os.makedirs(AUDIO_DIR, exist_ok=True)

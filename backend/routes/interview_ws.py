@@ -1,4 +1,5 @@
 import json
+from backend.access import authorized
 import asyncio
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 from pydantic import ValidationError
@@ -15,8 +16,7 @@ from backend.schemas.interview_ws import (
     WSServerInterviewCompleted,
     WSServerError,
     WSServerState,
-    WSServerLiveFeedback,
-    WSServerEvalStreamChunk
+    WSServerLiveFeedback
 )
 from services.live_feedback_analyzer import analyze_live_transcript
 import time
@@ -64,7 +64,9 @@ ws_router = APIRouter(tags=["Interview WebSocket"])
 
 @ws_router.websocket("/ws/interview/{session_id}")
 async def interview_websocket(websocket: WebSocket, session_id: str):
-    # 1. Accept connection
+    if not authorized(websocket, session_id):
+        await websocket.close(code=1008)
+        return
     await websocket.accept()
     ws_manager.set_loop(asyncio.get_running_loop())
     ws_manager.register(session_id, websocket)
@@ -100,9 +102,17 @@ async def interview_websocket(websocket: WebSocket, session_id: str):
         last_feedback_time = 0.0
         while True:
             data_str = await websocket.receive_text()
+            if not authorized(websocket, session_id):
+                await websocket.close(code=1008)
+                return
+            if len(data_str) > 65536:
+                await websocket.close(code=1009)
+                return
             try:
                 msg_dict = json.loads(data_str)
-            except json.JSONDecodeError:
+                if not isinstance(msg_dict, dict):
+                    raise ValueError("Expected object")
+            except (ValueError, RecursionError):
                 await websocket.send_text(WSServerError(
                     code="MALFORMED_MESSAGE",
                     message="Invalid JSON format."
@@ -127,7 +137,7 @@ async def interview_websocket(websocket: WebSocket, session_id: str):
 
                 # Throttle live feedback calculation to at most once per 1.5 seconds unless marked final
                 now = time.time()
-                if not update_req.is_final and (now - last_feedback_time) < 1.5:
+                if update_req.question_id != current_state.current_question_id or (now - last_feedback_time) < 0.5:
                     continue
 
                 q_obj = session_service.qb.get_question_by_id(update_req.question_id)
@@ -209,12 +219,6 @@ async def interview_websocket(websocket: WebSocket, session_id: str):
                         WSServerProcessing(stage=stage, progress=progress, message=message).model_dump_json()
                     )
 
-                def on_chunk_cb(chunk: str):
-                    ws_manager.broadcast_sync(
-                        session_id,
-                        WSServerEvalStreamChunk(stage="reasoning", chunk=chunk, progress=75).model_dump_json()
-                    )
-
                 try:
                     # Invoke domain service (synchronous call - explicitly off the async event loop)
                     upd_state, next_q, record, decision = await asyncio.to_thread(
@@ -222,18 +226,16 @@ async def interview_websocket(websocket: WebSocket, session_id: str):
                         session_id=session_id,
                         question_id=ans_req.question_id,
                         transcript=ans_req.transcript,
-                        content_analysis=ans_req.content_analysis or {},
-                        speech_metrics=ans_req.speech_metrics,
-                        visual_metrics=ans_req.visual_metrics,
-                        language_metrics=ans_req.language_metrics,
+                        content_analysis={},
                         duration=ans_req.duration,
-                        media_reference=ans_req.media_reference or "",
-                        on_stage=on_stage_cb,
-                        on_chunk=on_chunk_cb
+                        on_stage=on_stage_cb
                     )
                     
                     await websocket.send_text(WSServerProcessing(stage="selecting_next_question", progress=90, message="Compiling scorecard and selecting adaptive next steps...").model_dump_json())
                     
+                    if decision.decision_type.startswith("evaluation_"):
+                        await websocket.send_text(WSServerError(code="EVALUATION_FAILED", message=decision.reason).model_dump_json())
+                        continue
                     if upd_state.completion_status == "completed":
                         await websocket.send_text(WSServerInterviewCompleted(reason=decision.decision_type).model_dump_json())
                     else:

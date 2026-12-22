@@ -19,6 +19,12 @@ env/
 # ── Environment variables ───────────────────────────────────────────────────────
 .env
 *.env
+.env.*
+!.env.example
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
 
 # ── Streamlit ───────────────────────────────────────────────────────────────────
 .streamlit/secrets.toml

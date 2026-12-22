@@ -17,14 +17,19 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
 # Copy source code
-COPY . .
+COPY backend backend
+COPY core core
+COPY analytical_engine analytical_engine
+COPY services services
+COPY processors processors
 
 # Create cache and sessions directories
-RUN mkdir -p .sessions .cache/tts video audio
+RUN useradd -m zaira && mkdir -p .sessions .cache/tts video audio && chown -R zaira .sessions .cache video audio
+USER zaira
 
 EXPOSE 8000
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -f http://localhost:8000/api/health || exit 1
 
-CMD ["uvicorn", "backend.api:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "backend.api:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--ws-max-size", "65536"]

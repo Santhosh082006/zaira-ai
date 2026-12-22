@@ -9,10 +9,11 @@ if root_dir not in sys.path:
 import uvicorn
 
 if __name__ == "__main__":
-    print("Starting Zaira FastAPI backend on http://0.0.0.0:8000 ...", flush=True)
+    print("Starting Zaira FastAPI backend on http://127.0.0.1:8000 ...", flush=True)
     try:
         from backend.api import app
         print("Backend app loaded successfully. Starting uvicorn...", flush=True)
-        uvicorn.run(app, host="0.0.0.0", port=8000, log_level="info")
+        uvicorn.run(app, host="127.0.0.1", port=8000, log_level="info", access_log=False, ws_max_size=65536)
     except Exception as e:
-        print("Uvicorn startup error:", e, flush=True)
+        print("Uvicorn startup error:", type(e).__name__, flush=True)
+        sys.exit(1)

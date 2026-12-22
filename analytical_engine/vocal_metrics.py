@@ -116,7 +116,7 @@ def evaluate_vocal_performance(
 
     # What went well (Strengths)
     if pauses == 0 and duration >= 15.0:
-        went_well = "Your speaking pace was steady and continuous without hesitation."
+        went_well = "The recording contained no detected long pauses."
     elif t_min <= wpm <= t_max:
         went_well = f"Your speaking pace was conversational ({wpm:.0f} WPM), making your points easy to absorb."
     elif wpm < t_min:

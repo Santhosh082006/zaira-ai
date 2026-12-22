@@ -31,7 +31,7 @@ class AnswerEvaluator:
         visual_metrics = visual_metrics or {}
         language_metrics = language_metrics or {}
         
-        answer_id = f"ans_{uuid.uuid4().hex[:8]}"
+        answer_id = f"ans_{uuid.uuid4().hex}"
         
         # Determine target competencies
         target_comps = []

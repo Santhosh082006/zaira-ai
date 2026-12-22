@@ -1,26 +1,35 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import { Video, StopCircle, RefreshCcw, CheckCircle2 } from "lucide-react";
+import { Video, StopCircle } from "lucide-react";
 import { motion } from "../lib/motion";
-import axios from "axios";
+import { api, getApiBase } from "../lib/apiConfig";
 
 export default function LiveCamera({ onAnalysisStart }: { onAnalysisStart: (sessionId: string) => void }) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const [stream, setStream] = useState<MediaStream | null>(null);
   const [isRecording, setIsRecording] = useState(false);
-  const [recordedChunks, setRecordedChunks] = useState<Blob[]>([]);
+  const chunks = useRef<Blob[]>([]);
+  const [uploading, setUploading] = useState(false);
+  const [error, setError] = useState("");
+  const [attempt, setAttempt] = useState(0);
   const [hasPermission, setHasPermission] = useState<boolean | null>(null);
 
   useEffect(() => {
-    // Request camera permission on mount
+    let disposed = false;
+    let active: MediaStream | undefined;
     async function setupCamera() {
       try {
         const mediaStream = await navigator.mediaDevices.getUserMedia({ 
           video: { width: 1280, height: 720 }, 
           audio: true 
         });
+        if (disposed) {
+          mediaStream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        active = mediaStream;
         setStream(mediaStream);
         setHasPermission(true);
         if (videoRef.current) {
@@ -33,22 +42,21 @@ export default function LiveCamera({ onAnalysisStart }: { onAnalysisStart: (sess
     }
     setupCamera();
 
-    // Cleanup on unmount
     return () => {
-      if (stream) {
-        stream.getTracks().forEach((track) => track.stop());
-      }
+      disposed = true;
+      active?.getTracks().forEach((track) => track.stop());
     };
-  }, []);
+  }, [attempt]);
 
   const startRecording = () => {
     if (!stream) return;
-    const recorder = new MediaRecorder(stream, { mimeType: "video/webm" });
+    chunks.current = [];
+    const recorder = new MediaRecorder(stream);
     mediaRecorderRef.current = recorder;
 
     recorder.ondataavailable = (event) => {
       if (event.data.size > 0) {
-        setRecordedChunks((prev) => [...prev, event.data]);
+        chunks.current.push(event.data);
       }
     };
 
@@ -58,32 +66,37 @@ export default function LiveCamera({ onAnalysisStart }: { onAnalysisStart: (sess
 
   const stopRecordingAndAnalyze = () => {
     if (mediaRecorderRef.current && isRecording) {
-      mediaRecorderRef.current.onstop = async () => {
+      setUploading(true);
+      const recorder = mediaRecorderRef.current;
+      recorder.onstop = async () => {
         // Stop the camera tracks so the indicator turns off
         if (stream) {
           stream.getTracks().forEach((track) => track.stop());
         }
 
-        // Wait a tiny bit for the final chunk to append
-        setTimeout(async () => {
-          const blob = new Blob(recordedChunks, { type: "video/webm" });
-          const formData = new FormData();
-          // FastAPI endpoint expects a file
-          formData.append("file", blob, "live_recording.webm");
-
-          try {
-            const res = await axios.post("http://localhost:8000/api/analyze", formData);
-            onAnalysisStart(res.data.session_id);
-          } catch (err) {
-            console.error("Failed to upload recording", err);
-          }
-        }, 100);
+        const blob = new Blob(chunks.current, { type: recorder.mimeType });
+        chunks.current = [];
+        const formData = new FormData();
+        formData.append("file", blob, recorder.mimeType.includes("mp4") ? "live.mp4" : "live.webm");
+        try {
+          const res = await api.post(`${getApiBase()}/api/analyze`, formData);
+          onAnalysisStart(res.data.session_id);
+        } catch {
+          setError("Could not upload this recording. Check the connection and recording limits.");
+          setUploading(false);
+        }
       };
 
       mediaRecorderRef.current.stop();
       setIsRecording(false);
     }
   };
+
+  if (error) return <div role="alert">{error} <button onClick={() => {
+    setError("");
+    setStream(null);
+    setAttempt((n) => n + 1);
+  }}>Retry camera</button></div>;
 
   if (hasPermission === false) {
     return (
@@ -143,7 +156,7 @@ export default function LiveCamera({ onAnalysisStart }: { onAnalysisStart: (sess
           ) : (
             <>
               <div className="w-2.5 h-2.5 rounded-full bg-emerald-400" />
-              <span className="text-[11px] font-mono font-bold text-emerald-400 tracking-wider">STUDIO READY</span>
+              <span className="text-[11px] font-mono font-bold text-emerald-400 tracking-wider">{uploading ? "UPLOADING" : stream ? "STUDIO READY" : "CONNECTING"}</span>
             </>
           )}
         </div>
@@ -152,6 +165,7 @@ export default function LiveCamera({ onAnalysisStart }: { onAnalysisStart: (sess
         <div className="absolute bottom-6 left-1/2 -translate-x-1/2 flex items-center gap-4">
           {!isRecording ? (
             <button 
+              disabled={!stream || uploading}
               onClick={startRecording}
               className="bg-red-500 hover:bg-red-600 text-white w-14 h-14 rounded-full flex items-center justify-center shadow-[0_0_20px_rgba(239,68,68,0.4)] transition-all hover:scale-105 active:scale-95"
               aria-label="Start Recording"

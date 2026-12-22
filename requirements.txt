@@ -15,23 +15,33 @@ python-dotenv>=1.0.0
 # faster-whisper runs 3-4x faster than standard Whisper on CPU with INT8 quantization
 faster-whisper>=1.0.0
 openai-whisper>=20231117
-numpy>=1.24.0
+numpy>=1.24.0,<2
 librosa>=0.10.0
 # imageio-ffmpeg bundles a static ffmpeg executable directly inside the Python environment
 imageio-ffmpeg>=0.4.9
 
 # ── Visual Tracking & Behavioral Analysis ─────────────────────
-opencv-python-headless>=4.8.0
-mediapipe==0.10.14
-protobuf<5
+# Keep the legacy mp.solutions.face_mesh API used by services/visual_features.py.
+# MediaPipe 0.10.21 has a CPython 3.12 Windows wheel and requires NumPy <2 and
+# Protobuf <5. It also supplies opencv-contrib-python, so do not install a
+# second OpenCV distribution alongside it.
+mediapipe==0.10.21
+protobuf==4.25.9
+opencv-contrib-python==4.11.0.86
 
 # ── LLM Bridge & Providers ─────────────────────────────────────
-google-generativeai>=0.8.0
+google-generativeai==0.8.6
+# Compatible with MediaPipe's Protobuf <5 constraint.
+google-api-core==2.30.3
+grpcio-status==1.62.3
 openai>=1.0.0
 requests>=2.31.0
 
 # ── Reporting ──────────────────────────────────────────────────
 fpdf2>=2.8.0
+pypdf>=5
+python-docx>=1.1
+Pillow>=10
 
 # ── Optional Legacy Streamlit Dependencies (Option C: app.py) ──
 # Uncomment only if running the legacy Streamlit comparison studio

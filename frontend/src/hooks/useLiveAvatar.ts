@@ -41,6 +41,26 @@ interface UseLiveAvatarOptions {
   onError?: (err: string) => void;
 }
 
+type AvatarSession = import("@heygen/liveavatar-web-sdk").LiveAvatarSession;
+interface AvatarTrack {
+  kind: string;
+  mediaStreamTrack?: MediaStreamTrack;
+  attach(node: HTMLVideoElement): void;
+}
+interface AvatarInternals {
+  room?: {
+    on(name: "trackSubscribed", handler: (track: AvatarTrack, publication: unknown, participant: { identity?: string }) => void): void;
+    on(name: "trackUnsubscribed", handler: (track: AvatarTrack) => void): void;
+    on(name: "connectionStateChanged", handler: (state: string) => void): void;
+  };
+  _sessionEventSocket?: WebSocket;
+}
+
+function internals(session: AvatarSession): AvatarInternals {
+  // Optional SDK internals. Public playback controls still work without these.
+  return session as unknown as AvatarInternals;
+}
+
 export function useLiveAvatar({
   onSpeechStart,
   onSpeechEnd,
@@ -72,15 +92,15 @@ export function useLiveAvatar({
   });
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const sessionRef = useRef<any>(null);
+  const sessionRef = useRef<AvatarSession | null>(null);
   const connectingPromiseRef = useRef<Promise<boolean> | null>(null);
   const streamReadyRef = useRef<boolean>(false);
   const cachedTokenRef = useRef<string | null>(null);
   const currentEventIdRef = useRef<string | null>(null);
 
   // Direct WebRTC track references to bypass SDK participant ID filter bugs
-  const remoteVideoTrackRef = useRef<any>(null);
-  const remoteAudioTrackRef = useRef<any>(null);
+  const remoteVideoTrackRef = useRef<AvatarTrack | null>(null);
+  const remoteAudioTrackRef = useRef<AvatarTrack | null>(null);
   const mediaStreamRef = useRef<MediaStream | null>(null);
 
   // Safely attach remote tracks and stream to whatever video element is currently mounted
@@ -254,7 +274,7 @@ export function useLiveAvatar({
         reasonStr.includes("liveavatar") ||
         reasonStr.includes("keep-alive")
       ) {
-        console.warn("[LiveAvatar Notice Intercepted]:", reasonStr);
+        console.warn("LiveAvatar session unavailable.");
         event.preventDefault(); // Prevents Next.js development error modal from hijacking candidate UI
       }
     };
@@ -279,7 +299,7 @@ export function useLiveAvatar({
       // Fallback to raw WebSocket event below
     }
 
-    const socket = (session as any)._sessionEventSocket as WebSocket | undefined;
+    const socket = internals(session)._sessionEventSocket;
     const eventId =
       typeof crypto !== "undefined" && crypto.randomUUID
         ? crypto.randomUUID()
@@ -313,7 +333,7 @@ export function useLiveAvatar({
       // Fallback to raw WebSocket event below
     }
 
-    const socket = (session as any)._sessionEventSocket as WebSocket | undefined;
+    const socket = internals(session)._sessionEventSocket;
     const eventId =
       typeof crypto !== "undefined" && crypto.randomUUID
         ? crypto.randomUUID()
@@ -346,7 +366,7 @@ export function useLiveAvatar({
       // ignore
     }
 
-    const socket = (session as any)._sessionEventSocket as WebSocket | undefined;
+    const socket = internals(session)._sessionEventSocket;
     const eventId =
       typeof crypto !== "undefined" && crypto.randomUUID
         ? crypto.randomUUID()
@@ -428,7 +448,7 @@ export function useLiveAvatar({
         mediaStreamRef.current = stream;
 
         // Extract internal LiveKit Room directly
-        const room = (session as any).room;
+        const room = internals(session).room;
         if (room) {
           room.on("connectionStateChanged", (connState: string) => {
             setDiagnostics((d) => ({
@@ -438,7 +458,7 @@ export function useLiveAvatar({
           });
 
           // Intercept TrackSubscribed for all participants
-          room.on("trackSubscribed", (track: any, _pub: any, participant: any) => {
+          room.on("trackSubscribed", (track, _pub, participant) => {
             const pId = participant?.identity || "unknown";
             setDiagnostics((d) => ({
               ...d,
@@ -447,15 +467,15 @@ export function useLiveAvatar({
 
             if (track.kind === "video") {
               remoteVideoTrackRef.current = track;
-              (session as any)._remoteVideoTrack = track;
 
-              if (track.mediaStreamTrack) {
-                stream.addTrack(track.mediaStreamTrack);
+              const videoTrack = track.mediaStreamTrack;
+              if (videoTrack) {
+                stream.addTrack(videoTrack);
                 setDiagnostics((d) => ({
                   ...d,
                   remoteVideoReceived: true,
-                  videoTrackReadyState: track.mediaStreamTrack.readyState,
-                  videoTrackMuted: track.mediaStreamTrack.muted,
+                  videoTrackReadyState: videoTrack.readyState,
+                  videoTrackMuted: videoTrack.muted,
                   activeTracksCount: stream.getTracks().length,
                 }));
               }
@@ -469,7 +489,6 @@ export function useLiveAvatar({
               }
             } else if (track.kind === "audio") {
               remoteAudioTrackRef.current = track;
-              (session as any)._remoteAudioTrack = track;
 
               if (track.mediaStreamTrack) {
                 stream.addTrack(track.mediaStreamTrack);
@@ -486,7 +505,7 @@ export function useLiveAvatar({
             }
           });
 
-          room.on("trackUnsubscribed", (track: any) => {
+          room.on("trackUnsubscribed", (track) => {
             if (track.mediaStreamTrack && stream) {
               stream.removeTrack(track.mediaStreamTrack);
             }
@@ -530,7 +549,7 @@ export function useLiveAvatar({
           onSpeechEnd?.();
         });
 
-        session.on(SessionEvent.SESSION_DISCONNECTED, (_reason: any) => {
+        session.on(SessionEvent.SESSION_DISCONNECTED, () => {
           setState("IDLE");
           setHasActiveStream(false);
           streamReadyRef.current = false;
@@ -547,8 +566,8 @@ export function useLiveAvatar({
         try {
           await session.start();
         } catch (startErr: unknown) {
-          const errMsg = startErr instanceof Error ? startErr.message : String(startErr);
-          console.warn("[LiveAvatar] session.start failed:", errMsg);
+          const errMsg = String(startErr).toLowerCase().includes("credit")
+            ? "Avatar credits unavailable." : "Could not start avatar session.";
           try {
             if (typeof session.stop === "function") {
               session.stop();
@@ -583,17 +602,16 @@ export function useLiveAvatar({
         }
 
         // Monitor WebSocket events
-        const socket = (session as any)._sessionEventSocket as WebSocket | undefined;
+        const socket = internals(session)._sessionEventSocket;
         if (socket) {
           setDiagnostics((d) => ({ ...d, wsConnected: socket.readyState === WebSocket.OPEN }));
           socket.addEventListener("open", () => {
             setDiagnostics((d) => ({ ...d, wsConnected: true }));
           });
-          socket.addEventListener("error", (ev) => {
-            console.warn("[LiveAvatar WebSocket Error]:", ev);
+          socket.addEventListener("error", () => {
             setDiagnostics((d) => ({ ...d, lastError: "WebSocket communication error" }));
           });
-          socket.addEventListener("close", (ev) => {
+          socket.addEventListener("close", () => {
             setDiagnostics((d) => ({ ...d, wsConnected: false }));
           });
         }
@@ -608,8 +626,8 @@ export function useLiveAvatar({
 
         return true;
       } catch (err: unknown) {
-        const msg = err instanceof Error ? err.message : String(err);
-        console.warn("[LiveAvatar] Connection error:", msg);
+        const msg = String(err).toLowerCase().includes("credit")
+          ? "Avatar credits unavailable." : "Avatar connection failed.";
         setState("ERROR");
         setStatusMessage(
           msg.toLowerCase().includes("credit")
@@ -656,7 +674,7 @@ export function useLiveAvatar({
       }
 
       const session = sessionRef.current;
-      const socket = (session as any)._sessionEventSocket as WebSocket | undefined;
+      const socket = internals(session)._sessionEventSocket;
 
       if (!socket || socket.readyState !== WebSocket.OPEN) {
         console.warn("[LiveAvatar] WebSocket not open for speech streaming.");

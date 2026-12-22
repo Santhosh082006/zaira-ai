@@ -23,8 +23,8 @@ class WSDecisionModel(BaseModel):
 class WSClientSubmitAnswer(BaseModel):
     type: str = "submit_answer"
     question_id: str
-    transcript: str
-    duration: float = 0.0
+    transcript: str = Field(min_length=1, max_length=32000)
+    duration: float = Field(0, ge=0, le=3600)
     media_reference: Optional[str] = None
     speech_metrics: Optional[Dict[str, float]] = None
     language_metrics: Optional[Dict[str, float]] = None
@@ -32,8 +32,8 @@ class WSClientSubmitAnswer(BaseModel):
 class WSClientLiveTranscriptUpdate(BaseModel):
     type: str = "live_transcript_update"
     question_id: str
-    transcript: str
-    duration: float = 0.0
+    transcript: str = Field(min_length=1, max_length=32000)
+    duration: float = Field(0, ge=0, le=3600)
     is_final: bool = False
 
 class WSClientGetState(BaseModel):

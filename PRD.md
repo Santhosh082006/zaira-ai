@@ -1,5 +1,7 @@
 # Product Requirements Document (PRD)
 
+> Product goals. The [engineering report](audit/REPORT.md) documents which features have evidence and the remaining release blockers.
+
 ## Project Title
 **Zaira AI — Adaptive AI Interviewer**
 

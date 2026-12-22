@@ -1,6 +1,27 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback, RefObject } from "react";
+interface Recognition {
+  continuous: boolean;
+  interimResults: boolean;
+  lang: string;
+  onresult: (event: { resultIndex: number; results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }> }) => void;
+  onerror: (event: { error: string }) => void;
+  onend: () => void;
+  start(): void;
+  stop(): void;
+  abort(): void;
+}
+
+function speechEngine() {
+  if (typeof window === "undefined") return undefined;
+  const client = window as Window & {
+    SpeechRecognition?: new () => Recognition;
+    webkitSpeechRecognition?: new () => Recognition;
+  };
+  return client.SpeechRecognition || client.webkitSpeechRecognition;
+}
+
+import { useEffectEvent, useState, useRef, useEffect, useCallback, RefObject } from "react";
 
 export type RecorderState = "IDLE" | "RECORDING" | "RECORDED" | "PROCESSING" | "ERROR";
 
@@ -53,7 +74,7 @@ export function useAudioRecorder({
   // Live streaming transcription state
   const [finalTranscript, setFinalTranscript] = useState<string>("");
   const [interimTranscript, setInterimTranscript] = useState<string>("");
-  const [speechRecognitionSupported, setSpeechRecognitionSupported] = useState<boolean>(true);
+  const [speechRecognitionSupported, setSpeechRecognitionSupported] = useState(() => Boolean(speechEngine()));
 
   // Derived effective state: if parent is processing, show PROCESSING mode
   const effectiveState: RecorderState = isProcessing ? "PROCESSING" : internalState;
@@ -66,7 +87,7 @@ export function useAudioRecorder({
   const mediaRequestRef = useRef<Promise<MediaStream> | null>(null);
   const timerRef = useRef<NodeJS.Timeout | null>(null);
   const currentBlobRef = useRef<Blob | null>(null);
-  const recognitionRef = useRef<any>(null);
+  const recognitionRef = useRef<Recognition | null>(null);
 
   // Clean up recorder resources. A stream handed off from preflight belongs to
   // the interview session and is released by its owner, not this question view.
@@ -167,16 +188,6 @@ export function useAudioRecorder({
     if (stream?.active && videoRef.current) videoRef.current.srcObject = stream;
   }, [effectiveState, hasCamera]);
 
-  // Check speech recognition support once on client
-  useEffect(() => {
-    if (typeof window !== "undefined") {
-      const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-      if (!SpeechRec) {
-        setSpeechRecognitionSupported(false);
-      }
-    }
-  }, []);
-
   const getSupportedMimeType = (withVideo: boolean): string => {
     const videoTypes = [
       "video/webm;codecs=vp9,opus",
@@ -272,7 +283,7 @@ export function useAudioRecorder({
 
       // Start Live Speech Recognition in parallel
       if (typeof window !== "undefined") {
-        const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+        const SpeechRec = speechEngine();
         if (SpeechRec) {
           try {
             const recognition = new SpeechRec();
@@ -282,7 +293,7 @@ export function useAudioRecorder({
 
             let accumulatedFinal = "";
 
-            recognition.onresult = (event: any) => {
+            recognition.onresult = (event) => {
               let currentInterim = "";
               for (let i = event.resultIndex; i < event.results.length; ++i) {
                 const transcriptChunk = event.results[i][0].transcript;
@@ -304,7 +315,7 @@ export function useAudioRecorder({
 
             let recognitionFailed = false;
 
-            recognition.onerror = (event: any) => {
+            recognition.onerror = (event) => {
               if (event.error === "network" || event.error === "not-allowed" || event.error === "service-not-allowed") {
                 recognitionFailed = true;
                 setSpeechRecognitionSupported(false);
@@ -341,12 +352,13 @@ export function useAudioRecorder({
     }
   };
 
+  const startWhenReady = useEffectEvent(startRecording);
   // Automatically activate recording when autoStart triggers
   useEffect(() => {
     if (autoStart && internalState === "IDLE" && !isProcessing && !disabled) {
       const timer = setTimeout(() => {
         if (internalState === "IDLE" && !isProcessing && !disabled) {
-          startRecording();
+          startWhenReady();
         }
       }, 350);
       return () => clearTimeout(timer);

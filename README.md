@@ -3,9 +3,9 @@
 **Author:** Santhosh ([santhoshgg08@gmail.com](mailto:santhoshgg08@gmail.com))  
 **Repository:** [https://github.com/Santhosh082006/zaira-ai](https://github.com/Santhosh082006/zaira-ai)  
 
-TruthLens AI is a dual-engine multimodal AI platform combining:
-1. **Zaira AI — Next-Gen AI Interviewer**: A real-time, speech-first AI interview assessment system featuring a photorealistic 2D avatar with real-time audio-driven lip synchronization, live acoustic analysis, WebSocket streaming, and automated evaluation.
-2. **Multimodal Consistency Analyzer**: An objective narrative and video analysis system for comparing spoken accounts, extracting timeline events, evaluating verbal/non-verbal behavioral signals, and generating structured consistency reports.
+This is a local practice application. Zaira offers adaptive interviews with a 3D avatar and speech feedback. TruthLens provides recording analysis and comparison tools. The legacy Streamlit studio also offers narrative and timeline analysis. A human must evaluate consequential decisions. These scores cannot establish truthfulness, intent or suitability for employment.
+
+**Before upgrading** read the [engineering report](audit/REPORT.md). New sessions use a browser cookie and local storage on the server. Access expires after 24 hours. The API leaves earlier JSON sessions untouched and cannot reopen them. Keep this service on loopback.
 
 ---
 
@@ -33,10 +33,10 @@ pip install -r requirements.txt
 ```
 
 ### 3. Frontend Setup (Zaira AI)
-Ensure Node.js 18+ is installed.
+Use Node.js 22 or newer. The audit build ran on Node.js 26.
 ```bash
 cd frontend
-npm install
+npm ci
 cd ..
 ```
 
@@ -45,7 +45,7 @@ Copy `.env.example` to `.env`:
 ```bash
 cp .env.example .env
 ```
-Open `.env` and set your preferred LLM provider (`ollama`, `openrouter`, or `gemini`). For local offline use, install Ollama with `qwen2.5:7b`.
+Set `LLM_PROVIDER` to a specific provider to restrict model calls to that provider. The default `auto` can send input to Gemini, Groq and OpenRouter in succession when keys are configured. For a local LLM, use `ollama` and install the model configured by `OLLAMA_MODEL` (default `qwen2.5:7b`). Edge TTS, browser speech services, LiveAvatar and first-time model downloads can still use the network. Never set `TEST_MOCK_LLM=1` for real practice.
 
 ---
 
@@ -55,8 +55,8 @@ Open `.env` and set your preferred LLM provider (`ollama`, `openrouter`, or `gem
 **Windows**: Double-click `START_ZAIRA.bat` (automatically installs venv & npm packages on first run).
 **macOS / Linux**: Run `./start_zaira.sh`.
 
-### Option B: Docker Compose (Zero Setup)
-Run the entire suite with full system dependencies (including FFmpeg) in one command:
+### Option B: Docker Compose (experimental)
+Configure provider access first. Compose uses new named volumes for server data. The images have not been validated in this audit.
 ```bash
 docker compose up --build
 ```
@@ -66,7 +66,7 @@ docker compose up --build
 ### Option C: Manual Start
 1. **Start the FastAPI Backend**:
    ```bash
-   venv/Scripts/uvicorn backend.api:app --host 0.0.0.0 --port 8000
+   python run_backend.py
    ```
 2. **Start the Next.js Frontend**:
    ```bash
@@ -75,56 +75,27 @@ docker compose up --build
    ```
 3. Open `http://127.0.0.1:3000` in your browser.
 
-### Option C: Streamlit Multimodal Consistency Studio
-To run the original video/audio comparison studio:
+### Option D: Streamlit Multimodal Consistency Studio
+Install the optional dependencies listed in `requirements.txt` in a separate environment. This legacy tool has its own storage and access behavior.
 ```bash
-streamlit run app.py
+streamlit run app.py --server.address 127.0.0.1
 ```
 Opens in your browser at `http://localhost:8501`.
 
 ---
 
-## 🎯 Architecture Overview
+## Working with the current application
 
-```text
-Truth-Lens-ai/
-├── START_ZAIRA.bat             # One-click Windows launcher for full suite
-├── requirements.txt            # Python dependencies (FastAPI, Streamlit, ML, Edge-TTS)
-├── .env.example                # Canonical environment template
-├── backend/                    # FastAPI High-Performance Backend
-│   ├── api.py                  # Real API server, WebSockets & health checks
-│   ├── routes/                 # REST endpoints (/interview, /tts, /avatar/token)
-│   └── schemas/                # Pydantic v2 data models & request/response contracts
-├── frontend/                   # Next.js 16 (React 19, Tailwind v4) Web Application
-│   ├── src/app/                # App router and main pages
-│   ├── src/components/         # UI components
-│   │   ├── InterviewDashboard.tsx  # Adaptive interview session manager
-│   │   ├── InterviewerAvatar.tsx   # 2D real-time audio-driven lip-sync avatar
-│   │   ├── AudioRecorder.tsx       # Live speech-to-text candidate recording console
-│   │   └── CompareDashboard.tsx    # Multimodal cross-comparison dashboard
-│   ├── public/images/          # Avatar portraits & 5 anatomical viseme frames
-│   └── public/models/          # 3D Ready Player Me assets & acoustic models
-├── core/                       # Core Analytical & Adaptive Controllers
-│   ├── interview_controller.py # Adaptive questioning state machine
-│   ├── interview_session.py    # Active session lifecycle & evaluation storage
-│   ├── question_bank.py        # Curated technical & behavioral question catalog
-│   └── questions.json          # Standardized question database
-├── services/                   # Deep Learning & AI Inference Services
-│   ├── llm_provider.py         # Multi-provider LLM bridge (Ollama, Gemini, OpenRouter)
-│   ├── speech_to_text.py       # OpenAI Whisper on-device transcription
-│   └── live_feedback_analyzer.py # Real-time coaching signals
-├── scripts/                    # Core Generators & Developer Utilities
-│   ├── build_standard_questions.py   # Question bank compiler
-│   └── render_anatomical_visemes.py  # 2D viseme frame generator
-└── tests/                      # Automated validation suites
+Open the frontend and API using the same hostname, either `127.0.0.1` or `localhost`. For the interview model, open `/candidate-preview`, choose Live Animation & Speech, then Preview interview model. The main dashboard uses `frontend/public/models/zaira.glb`. The candidate model is separate.
+
+The FastAPI service stores new sessions in `ZAIRA_DATA_DIR` (default `.sessions`). Use one server process and a private directory on a local disk. Export or delete completed sessions from the results view before leaving. Exports contain personal data. Lost cookies cannot be recovered. Automatic cleanup runs at startup and then hourly. Existing TTS files are untouched. New TTS disk caching is disabled unless you set `ZAIRA_TTS_DISK_CACHE=1`.
+
+Run these checks from the repository root with the virtual environment active.
+
+```bash
+python scripts/test_offline.py
+npm --prefix frontend run lint
+npm --prefix frontend run build
 ```
 
----
-
-## 👩‍💼 Zaira 2D Audio-Driven Lip-Sync Engine
-
-Zaira uses a client-side 2D viseme animation engine:
-- **Zero Hallucination / Distortions**: Preserves Zaira's photographic identity, lighting, and facial proportions from `zaira-avatar.png`.
-- **Anatomical Visemes**: 5 states (`zaira-viseme-0.png` to `zaira-viseme-4.png`) representing resting closed smile, soft consonants (5px jaw drop), active vowels (10px drop with dental arch and dark oral depth), open vowels (16px drop), and rounded vowels.
-- **Real-Time Audio Synchronization**: Web Audio Analyser reads acoustic energy and speech formant frequencies at 60 FPS, actively moving the mouth on syllables and returning to resting closed smile during pauses and when audio completes.
-- **Zero Paid Dependencies**: 100% free, runs client-side with Microsoft Edge-TTS delivering high-fidelity voice audio.
+The broader `python scripts/test_offline.py --broad` suite needs Streamlit and includes tests that require genuine semantic scoring to pass. See the [test record and known failures](audit/REPORT.md#verification).

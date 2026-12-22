@@ -71,7 +71,7 @@ def extract_audio_from_video(video_path: str, output_path: str) -> bool:
         cmd = [
             ffmpeg_exe,
             "-y",
-            "-i", video_path,
+            "-nostdin", "-protocol_whitelist", "file", "-i", video_path, "-t", "601",
             "-vn",
             "-acodec", "pcm_s16le",
             "-ar", "16000",
@@ -85,7 +85,7 @@ def extract_audio_from_video(video_path: str, output_path: str) -> bool:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            check=False
+            timeout=60, check=False
         )
         
         if result.returncode != 0:

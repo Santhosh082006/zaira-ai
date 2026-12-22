@@ -1,11 +1,11 @@
 "use client";
 
-import { useState, useRef } from "react";
+import { useEffect, useState, useRef } from "react";
+import SessionActions from "../components/SessionActions";
 import Link from "next/link";
 import { UploadCloud, CheckCircle2, Video, FileVideo, BrainCircuit, SplitSquareHorizontal, Sparkles, AlertCircle, FileSearch } from "lucide-react";
 import { motion, AnimatePresence } from "../lib/motion";
-import axios from "axios";
-import { getApiBase, getWsBase } from "../lib/apiConfig";
+import { type AnalysisResult, api, getApiBase, getWsBase } from "../lib/apiConfig";
 import CategoryCards from "../components/CategoryCards";
 import TelemetrySection from "../components/TelemetrySection";
 import LiveCamera from "../components/LiveCamera";
@@ -16,12 +16,23 @@ export default function Dashboard() {
   const [activeTab, setActiveTab] = useState("interview");
   const [file, setFile] = useState<File | null>(null);
   const [isUploading, setIsUploading] = useState(false);
-  const [sessionId, setSessionId] = useState<string | null>(null);
   const [statusText, setStatusText] = useState("");
   const [progress, setProgress] = useState(0);
   const [analysisComplete, setAnalysisComplete] = useState(false);
-  const [analysisData, setAnalysisData] = useState<any>(null);
+  const [analysisData, setAnalysisData] = useState<AnalysisResult | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  useEffect(() => () => {
+    wsRef.current?.close();
+    wsRef.current = null;
+  }, []);
+
+  const clearResult = () => {
+    setIsUploading(false);
+    setAnalysisComplete(false);
+    setAnalysisData(null);
+    setStatusText("");
+    setFile(null);
+  };
 
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files && e.target.files[0]) {
@@ -31,9 +42,9 @@ export default function Dashboard() {
 
   const fetchAnalysisResult = async (sid: string) => {
     try {
-      const res = await axios.get(`${getApiBase()}/api/analysis/${sid}`);
+      const res = await api.get(`${getApiBase()}/api/analysis/${sid}`, { timeout: 15000 });
       if (res.data) {
-        if (res.data.status === "completed") {
+        if (["completed", "partial"].includes(res.data.status)) {
           setAnalysisData(res.data);
           setAnalysisComplete(true);
           setIsUploading(false);
@@ -42,8 +53,7 @@ export default function Dashboard() {
           setIsUploading(false);
         }
       }
-    } catch (err) {
-      console.error("Failed to load analysis results", err);
+    } catch {
       setStatusText("Failed to retrieve analysis results from server.");
       setIsUploading(false);
     }
@@ -55,13 +65,14 @@ export default function Dashboard() {
     setAnalysisComplete(false);
     setAnalysisData(null);
     setProgress(0);
-    setStatusText("Uploading footage to secure analysis pipeline...");
+    setStatusText("Uploading recording for analysis...");
 
     const formData = new FormData();
     formData.append("file", file);
 
     try {
-      const res = await axios.post(`${getApiBase()}/api/analyze`, formData, {
+      const res = await api.post(`${getApiBase()}/api/analyze`, formData, {
+        timeout: 120000,
         onUploadProgress: (progressEvent) => {
           if (progressEvent.total) {
             const percentCompleted = Math.round((progressEvent.loaded * 100) / progressEvent.total);
@@ -72,9 +83,9 @@ export default function Dashboard() {
       });
       const sid = res.data.session_id;
       listenToSession(sid);
-    } catch (err) {
-      console.error(err);
-      setStatusText("Analysis failed. Please check server connection.");
+    } catch {
+      setIsUploading(false);
+      setStatusText("Upload failed. Check the connection and use a video with audio up to 64 MiB and 10 minutes.");
     }
   };
 
@@ -83,20 +94,30 @@ export default function Dashboard() {
     setAnalysisComplete(false);
     setAnalysisData(null);
     setProgress(0);
-    setSessionId(sid);
     
     const ws = new WebSocket(`${getWsBase()}/api/ws/status/${sid}`);
+    wsRef.current?.close();
     wsRef.current = ws;
+    let finished = false;
+    ws.onclose = ws.onerror = () => {
+      if (finished || wsRef.current !== ws) return;
+      finished = true;
+      setStatusText("Analysis connection failed. Please retry.");
+      setIsUploading(false);
+    };
 
     ws.onmessage = (event) => {
+      if (finished || wsRef.current !== ws) return;
       const data = JSON.parse(event.data);
       setStatusText(data.status);
       setProgress(data.progress);
 
       if (data.progress === 100) {
+        finished = true;
         fetchAnalysisResult(sid);
         ws.close();
       } else if (data.status && data.status.startsWith("Error:")) {
+        finished = true;
         setIsUploading(false);
         setStatusText(data.status);
         ws.close();
@@ -106,6 +127,9 @@ export default function Dashboard() {
 
   return (
     <div className="flex flex-col md:flex-row min-h-screen bg-[#050508] text-zinc-100">
+      {!isUploading && !analysisComplete && statusText && (
+        <p role="alert" className="fixed bottom-6 left-6 z-50 bg-zinc-900 p-4 rounded-xl text-amber-300">{statusText}</p>
+      )}
       {/* MOBILE / RESPONSIVE TOP NAVIGATION */}
       <div className="md:hidden flex flex-col p-4 border-b border-white/[0.08] sticky top-0 z-50 bg-[#07080c]/90 backdrop-blur-xl">
         <div className="flex items-center justify-between mb-3">
@@ -408,6 +432,7 @@ export default function Dashboard() {
                           </div>
                         </div>
                         <p className="text-xs text-zinc-400 max-w-md mx-auto">
+                          {analysisData.status === "partial" && <strong role="status">Partial assessment. Some signals were unavailable. </strong>}
                           {analysisData.assessment_text || "Evidence-backed multimodal performance audit completed."}
                         </p>
                       </div>
@@ -469,14 +494,10 @@ export default function Dashboard() {
                         />
                       </div>
 
+                      <SessionActions sessionId={analysisData.session_id} onDeleted={clearResult} />
                       <div className="flex justify-center pt-2 pb-6">
                         <button 
-                          onClick={() => {
-                            setIsUploading(false);
-                            setAnalysisComplete(false);
-                            setAnalysisData(null);
-                            setFile(null);
-                          }}
+                          onClick={clearResult}
                           className="px-6 py-2.5 rounded-xl font-medium text-xs text-zinc-300 border border-white/[0.1] hover:bg-white/[0.04] transition-all"
                         >
                           Analyze Another Video

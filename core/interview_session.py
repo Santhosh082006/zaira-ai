@@ -1,5 +1,6 @@
 import uuid
-import json
+import sqlite3
+from contextlib import closing
 import os
 import threading
 from typing import Optional, Dict, Any, Tuple, List, Callable
@@ -16,14 +17,21 @@ class InterviewSessionService:
         self.cm = CompetencyMap()
         self.controller = AdaptiveInterviewController(self.qb, self.cm)
         self.evaluator = AnswerEvaluator(self.cm)
-        self.checkpoint_dir = checkpoint_dir
-        
-        if not os.path.exists(self.checkpoint_dir):
-            os.makedirs(self.checkpoint_dir)
-            
-        self.active_sessions: Dict[str, InterviewState] = {}
-        self.answer_records: Dict[str, AnswerRecord] = {}
-        self.retry_originals: Dict[str, AnswerRecord] = {}
+        os.makedirs(checkpoint_dir, exist_ok=True)
+        self.database = os.path.join(checkpoint_dir, "interviews.db")
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.executescript("""
+                CREATE TABLE IF NOT EXISTS interviews (
+                    sid TEXT PRIMARY KEY, version INTEGER NOT NULL, payload TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS answers (
+                    aid TEXT PRIMARY KEY, sid TEXT NOT NULL, question TEXT NOT NULL, payload TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS answers_session ON answers(sid, question);
+                CREATE TABLE IF NOT EXISTS questions (
+                    sid TEXT NOT NULL, qid TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(sid, qid)
+                );
+            """)
         self.revision_deltas: Dict[str, Dict[str, Any]] = {}
         self._session_locks: Dict[str, threading.RLock] = {}
         self._global_lock = threading.Lock()
@@ -163,7 +171,7 @@ class InterviewSessionService:
         job_description: Optional[str] = None
     ) -> Tuple[InterviewState, Optional[Question]]:
         
-        session_id = f"sess_{uuid.uuid4().hex[:12]}"
+        session_id = f"sess_{uuid.uuid4().hex}"
         
         # Normalize interview_type and level
         type_norm = (interview_type or "job").lower().strip()
@@ -228,7 +236,6 @@ class InterviewSessionService:
             state.question_history.append(question.id)
             
         # Add to state and save checkpoint
-        self.active_sessions[session_id] = state
         self._save_checkpoint(state)
         
         return state, question
@@ -272,7 +279,7 @@ class InterviewSessionService:
             visual_metrics=analysis.visual_metrics,
             language_metrics=analysis.language_metrics,
             duration=analysis.duration,
-            media_reference=analysis.media_reference,
+            media_reference="",
             on_stage=on_stage,
             on_chunk=on_chunk
         )
@@ -330,27 +337,6 @@ class InterviewSessionService:
                 on_chunk=on_chunk
             )
             
-            # Check if this answer is a retry revision
-            key = f"{session_id}_{question_id}"
-            revision_delta = None
-            if key in self.retry_originals:
-                original_rec = self.retry_originals[key]
-                record.is_revision = True
-                record.revision_target_answer_id = original_rec.answer_id
-                revision_delta = self.compare_answer_revision(original_rec, record)
-                self.revision_deltas[record.answer_id] = revision_delta
-                del self.retry_originals[key]
-
-            # Cache latest record in memory and save checkpoint
-            self.answer_records[record.answer_id] = record
-            self.answer_records[f"{session_id}_{question_id}_latest"] = record
-            try:
-                rec_path = os.path.join(self.checkpoint_dir, f"{record.answer_id}.json")
-                with open(rec_path, 'w', encoding='utf-8') as f:
-                    f.write(record.model_dump_json())
-            except Exception as ce:
-                pass
-
             # Check Evaluation Status
             if record.structured_evaluation and record.structured_evaluation.evaluation_status != "success":
                 # Rollback: Do not save working_state. Do not advance.
@@ -363,6 +349,16 @@ class InterviewSessionService:
                 )
                 return state, question, record, decision
             
+            revision_delta = None
+            if state.retry_answer_id:
+                original = self.get_answer_record(state.retry_answer_id)
+                if original is None:
+                    raise ValueError("Original answer unavailable")
+                record.is_revision = True
+                record.revision_target_answer_id = original.answer_id
+                revision_delta = self.compare_answer_revision(original, record)
+                working_state.retry_answer_id = None
+
             # Determine Next Action
             decision = self.controller.determine_next_action(working_state, latest_answer=record)
             
@@ -374,8 +370,9 @@ class InterviewSessionService:
                 working_state.current_question_id = next_question.id
                 working_state.question_history.append(next_question.id)
                 
-            self._save_checkpoint(working_state)
-            self.active_sessions[session_id] = working_state
+            self._save_checkpoint(working_state, record)
+            if revision_delta:
+                self.revision_deltas[record.answer_id] = revision_delta
             
             return working_state, next_question, record, decision
 
@@ -392,16 +389,19 @@ class InterviewSessionService:
             if not question:
                 raise ValueError(f"Question {question_id} not found.")
 
-            orig_record = self.answer_records.get(f"{session_id}_{question_id}_latest")
-            if orig_record:
-                self.retry_originals[f"{session_id}_{question_id}"] = orig_record
+            with closing(sqlite3.connect(self.database)) as db:
+                row = db.execute("SELECT payload FROM answers WHERE sid=? AND question=? ORDER BY rowid DESC LIMIT 1",
+                                 (session_id, question_id)).fetchone()
+            if not row:
+                raise ValueError("Only answered questions from this interview can be retried.")
+            orig_record = AnswerRecord.model_validate_json(row[0])
+            state.retry_answer_id = orig_record.answer_id
 
             state.current_question_id = question_id
             if state.completion_status == "completed":
                 state.completion_status = "in_progress"
 
             self._save_checkpoint(state)
-            self.active_sessions[session_id] = state
             return state, question, orig_record
 
     def compare_answer_revision(self, original: AnswerRecord, revised: AnswerRecord) -> Dict[str, Any]:
@@ -445,36 +445,55 @@ class InterviewSessionService:
             "is_improved": quality_delta > 0
         }
 
+    def delete_session(self, session_id: str):
+        with self._get_session_lock(session_id), closing(sqlite3.connect(self.database)) as db, db:
+            db.execute("PRAGMA secure_delete=ON")
+            db.execute("BEGIN IMMEDIATE")
+            for (aid,) in db.execute("SELECT aid FROM answers WHERE sid=?", (session_id,)):
+                self.revision_deltas.pop(aid, None)
+            for (qid,) in db.execute("SELECT qid FROM questions WHERE sid=?", (session_id,)):
+                self.qb.forget_question(qid)
+            db.execute("DELETE FROM answers WHERE sid=?", (session_id,))
+            db.execute("DELETE FROM questions WHERE sid=?", (session_id,))
+            db.execute("DELETE FROM interviews WHERE sid=?", (session_id,))
+
     def get_session(self, session_id: str) -> Optional[InterviewState]:
-        if session_id in self.active_sessions:
-            return self.active_sessions[session_id]
-        
-        # Try loading from disk
-        path = os.path.join(self.checkpoint_dir, f"{session_id}.json")
-        if os.path.exists(path):
-            with open(path, 'r', encoding='utf-8') as f:
-                data = json.load(f)
-                state = InterviewState(**data)
-                self.active_sessions[session_id] = state
-                return state
-        return None
+        with closing(sqlite3.connect(self.database)) as db:
+            row = db.execute("SELECT payload FROM interviews WHERE sid=?", (session_id,)).fetchone()
+            if not row:
+                return None
+            state = InterviewState.model_validate_json(row[0])
+            for qid, payload in db.execute("SELECT qid,payload FROM questions WHERE sid=?", (session_id,)):
+                if self.qb.get_question_by_id(qid) is None:
+                    self.qb.add_question(Question.model_validate_json(payload))
+            return state
 
     def get_answer_record(self, answer_id: str) -> Optional[AnswerRecord]:
-        if answer_id in self.answer_records:
-            return self.answer_records[answer_id]
-        path = os.path.join(self.checkpoint_dir, f"{answer_id}.json")
-        if os.path.exists(path):
-            try:
-                with open(path, 'r', encoding='utf-8') as f:
-                    data = json.load(f)
-                    record = AnswerRecord(**data)
-                    self.answer_records[answer_id] = record
-                    return record
-            except Exception:
-                return None
-        return None
+        with closing(sqlite3.connect(self.database)) as db:
+            row = db.execute("SELECT payload FROM answers WHERE aid=?", (answer_id,)).fetchone()
+            return AnswerRecord.model_validate_json(row[0]) if row else None
 
-    def _save_checkpoint(self, state: InterviewState):
-        path = os.path.join(self.checkpoint_dir, f"{state.session_id}.json")
-        with open(path, 'w', encoding='utf-8') as f:
-            f.write(state.model_dump_json())
+    def _save_checkpoint(self, state: InterviewState, record: Optional[AnswerRecord] = None):
+        # Compare versions after inference so concurrent workers cannot overwrite a newer answer.
+        sid = state.session_id
+        version = state.version
+        saved = state.model_copy(update={"version": version + 1})
+        with closing(sqlite3.connect(self.database)) as db, db:
+            if version == 0:
+                db.execute("INSERT INTO interviews VALUES (?,?,?)", (sid, 1, saved.model_dump_json()))
+            else:
+                updated = db.execute(
+                    "UPDATE interviews SET payload=?,version=version+1 WHERE sid=? AND version=?",
+                    (saved.model_dump_json(), sid, version))
+                if not updated.rowcount:
+                    raise ValueError("Session changed. Reload before submitting again.")
+            if record:
+                db.execute("INSERT INTO answers VALUES (?,?,?,?)",
+                           (record.answer_id, sid, record.question_id, record.model_dump_json()))
+            if state.current_question_id:
+                question = self.qb.get_question_by_id(state.current_question_id)
+                if question is None:
+                    raise ValueError("Current question unavailable")
+                db.execute("INSERT OR IGNORE INTO questions VALUES (?,?,?)",
+                           (sid, question.id, question.model_dump_json()))
+        state.version = saved.version
