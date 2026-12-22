@@ -27,7 +27,7 @@ def inspect_media(path):
             "-map", "0:a:0", "-map", "0:v:0?", "-t", str(MAX_SECONDS + 1),
             "-c", "copy", "-progress", "pipe:1", "-f", "null", "-"
         ], capture_output=True, timeout=15, encoding="utf-8", errors="replace")
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, RuntimeError, subprocess.TimeoutExpired):
         raise HTTPException(503, "Media inspection unavailable or timed out")
     times = re.findall(r"^out_time_us=(\d+)", result.stdout, re.M)
     if result.returncode or not times or int(times[-1]) < 1:

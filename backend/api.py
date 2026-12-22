@@ -27,9 +27,6 @@ os.environ["MPLCONFIGDIR"] = mpl_dir
 
 from backend.access import RequestLimits, ORIGINS, STORE, grant, require_access, authorized, expired_sessions, revoke
 from backend.uploads import stage_media
-from services.media_utils import ensure_ffmpeg_in_path
-ensure_ffmpeg_in_path()
-
 from core.constants import AUDIO_DIR
 from processors.ingestion.video_demuxer import demux_video_to_audio
 from services.speech_to_text import transcribe_audio, load_whisper_model
@@ -201,8 +198,17 @@ async def run_real_pipeline(session_id: str, video_path: str):
         except Exception as e:
             raise RuntimeError("Transcription unavailable") from e
 
-        if not transcript or not str(transcript.get("text", "") if isinstance(transcript, dict) else transcript).strip():
-            raise ValueError("No speech detected")
+        curr_trans = (transcript.get("text", "") if isinstance(transcript, dict) else str(transcript or "")).strip()
+        if not curr_trans:
+            failed_payload = {
+                "session_id": session_id,
+                "status": "failed",
+                "progress": 0,
+                "error": "No audible speech was detected. Check the recording and retry.",
+            }
+            analysis_sessions[session_id] = failed_payload
+            _save_session_checkpoint(session_id, failed_payload)
+            return
 
         # Step 3: Speech Features
         analysis_sessions[session_id]["progress"] = 50
@@ -229,7 +235,6 @@ async def run_real_pipeline(session_id: str, video_path: str):
         analysis_sessions[session_id]["message"] = "Computing performance scores..."
         _save_session_checkpoint(session_id, analysis_sessions[session_id])
         
-        curr_trans = (transcript.get("text", "") if isinstance(transcript, dict) else str(transcript or "")).strip()
         story_data = None
         if len(curr_trans.split()) >= 6:
             try:
@@ -336,7 +341,7 @@ async def run_real_pipeline(session_id: str, video_path: str):
         analysis_sessions[session_id] = completed_payload
         _save_session_checkpoint(session_id, completed_payload)
     except Exception as e:
-        logger.warning("Analysis unsuccessful (%s)", type(e).__name__)
+        logger.exception("Analysis unsuccessful (%s)", type(e).__name__)
         err_msg = "Could not evaluate this recording. Check for audible speech and retry."
         failed_payload = {
             "session_id": session_id,

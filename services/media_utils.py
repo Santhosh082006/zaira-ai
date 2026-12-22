@@ -1,56 +1,27 @@
 import os
-import sys
 import shutil
 import subprocess
 
-def ensure_ffmpeg_in_path() -> str:
+def get_ffmpeg_binary() -> str:
+    """Find a runnable FFmpeg, preferring a system installation.
+
+    CI and production should install FFmpeg as an OS package. The imageio
+    wheel remains a Windows/local fallback, but is never copied or aliased;
+    on POSIX an absent execute bit makes it unusable and it is rejected.
     """
-    Ensures that an executable named 'ffmpeg' is accessible in PATH.
-    Discovers imageio_ffmpeg, creates standard 'ffmpeg.exe' aliases in known
-    script/bin directories if missing, and prepends the directory to os.environ['PATH'].
-    """
+    system_exe = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe")
+    if system_exe:
+        return system_exe
+
     try:
         import imageio_ffmpeg
-        exe = imageio_ffmpeg.get_ffmpeg_exe()
-        if exe and os.path.exists(exe):
-            exe_dir = os.path.dirname(exe)
-            std_ffmpeg = os.path.join(exe_dir, "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
-            if not os.path.exists(std_ffmpeg):
-                try:
-                    shutil.copyfile(exe, std_ffmpeg)
-                except Exception:
-                    pass
+        bundled_exe = imageio_ffmpeg.get_ffmpeg_exe()
+    except (ImportError, OSError, RuntimeError):
+        bundled_exe = None
 
-            scripts_dir = os.path.dirname(os.path.abspath(sys.executable))
-            venv_ffmpeg = os.path.join(scripts_dir, "ffmpeg.exe" if sys.platform == "win32" else "ffmpeg")
-            if not os.path.exists(venv_ffmpeg):
-                try:
-                    shutil.copyfile(exe, venv_ffmpeg)
-                except Exception:
-                    pass
-
-            current_path = os.environ.get("PATH", "")
-            path_dirs = set(current_path.split(os.pathsep))
-            for d in [scripts_dir, exe_dir]:
-                if d and d not in path_dirs:
-                    os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
-                    path_dirs.add(d)
-
-            return std_ffmpeg if os.path.exists(std_ffmpeg) else exe
-    except Exception:
-        pass
-    return "ffmpeg"
-
-# Automatically ensure ffmpeg is configured on module load
-ensure_ffmpeg_in_path()
-
-def get_ffmpeg_binary() -> str:
-    """
-    Locates an available ffmpeg binary.
-    Prioritizes imageio_ffmpeg (self-contained python wheel) if installed,
-    otherwise falls back to system 'ffmpeg'.
-    """
-    return ensure_ffmpeg_in_path()
+    if bundled_exe and os.path.isfile(bundled_exe) and os.access(bundled_exe, os.X_OK):
+        return bundled_exe
+    raise RuntimeError("FFmpeg is unavailable. Install FFmpeg and ensure it is on PATH.")
 
 def extract_audio_from_video(video_path: str, output_path: str) -> bool:
     """

@@ -259,7 +259,7 @@ def _clean_and_parse_json(raw_response: str) -> dict:
     
     try:
         return json.loads(raw.strip())
-    except json.JSONDecodeError:
+    except json.JSONDecodeError as first_error:
         # Fallback repair for trailing truncation
         s = raw.strip()
         # Remove trailing unclosed string or incomplete key/value
@@ -267,7 +267,10 @@ def _clean_and_parse_json(raw_response: str) -> dict:
         open_curlies = s.count("{") - s.count("}")
         open_squares = s.count("[") - s.count("]")
         s += ("]" * max(0, open_squares)) + ("}" * max(0, open_curlies))
-        return json.loads(s)
+        try:
+            return json.loads(s)
+        except json.JSONDecodeError as exc:
+            raise ValueError("Provider response was not valid JSON") from first_error
 
 def generate_structured_evaluation(
     question: Question,

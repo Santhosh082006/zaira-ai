@@ -48,7 +48,7 @@ class LocalTests(unittest.TestCase):
         while layer is not None:
             if isinstance(layer, access.RequestLimits):
                 layer.counts.clear()
-                layer.route_counts.clear()
+                layer.route_hits.clear()
                 break
             layer = getattr(layer, "app", None)
 
@@ -64,6 +64,10 @@ class LocalTests(unittest.TestCase):
         self.q = s["current_question"]["id"]
         self.payload = {"question_id": self.q, "session_id": self.sid,
                         "transcript": "I documented the migration plan, tested the backup and reduced downtime by half."}
+
+    def test_ffmpeg_prefers_system_executable(self):
+        with patch("services.media_utils.shutil.which", return_value="/usr/bin/ffmpeg"):
+            self.assertEqual(get_ffmpeg_binary(), "/usr/bin/ffmpeg")
 
     def test_explicit_provider_stays_selected(self):
         from services import llm_provider
@@ -259,6 +263,7 @@ class LocalTests(unittest.TestCase):
             transcribe.assert_called_once()
             self.assertEqual(result["status"], "failed")
             self.assertNotIn("overall_score", result)
+            self.assertIn("No audible speech", result["error"])
             with owner.websocket_connect("/api/ws/status/" + sid) as ws:
                 self.assertTrue(ws.receive_json()["status"].startswith("Error:"))
             self.assertEqual(owner.delete("/api/sessions/" + sid).status_code, 204)

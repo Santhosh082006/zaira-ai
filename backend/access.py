@@ -7,7 +7,7 @@ import re
 import secrets
 import sqlite3
 import time
-from collections import Counter
+from collections import Counter, defaultdict, deque
 from contextlib import closing
 from pathlib import Path
 
@@ -71,7 +71,7 @@ class RequestLimits:
     def __init__(self, app):
         self.app = app
         self.counts = Counter()
-        self.route_counts = Counter()
+        self.route_hits = defaultdict(deque)
         self.minute = 0
 
     async def __call__(self, scope, receive, send):
@@ -94,7 +94,6 @@ class RequestLimits:
         minute = int(time.monotonic() // 60)
         if minute != self.minute:
             self.counts.clear()
-            self.route_counts.clear()
             self.minute = minute
         client = (scope.get("client") or ("unknown",))[0]
         expensive = scope.get("method") == "POST"
@@ -110,9 +109,13 @@ class RequestLimits:
         }
         if expensive and path in route_limits:
             route_key = (client, path)
-            self.route_counts[route_key] += 1
-            if self.route_counts[route_key] > route_limits[path]:
+            hits = self.route_hits[route_key]
+            now = time.monotonic()
+            while hits and now - hits[0] >= 60:
+                hits.popleft()
+            if len(hits) >= route_limits[path]:
                 return await deny(429, "This operation is temporarily rate limited.")
+            hits.append(now)
         if ws:
             return await self.app(scope, receive, send)
 
